@@ -1,5 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { SignedIn, SignedOut, SignIn, UserButton, useAuth } from "@clerk/clerk-react";
+import InvoiceWorkbench from './InvoiceWorkbench';
+import { TaxAllocationSection } from './AuditReview';
 
 // Utility: Comprehensive Date Parser that parses ISO, Indian (DD-MM-YYYY), slash, and 8-digit formats
 export const parseDateParts = (rawDate) => {
@@ -510,11 +512,199 @@ function App() {
             }
         }
 
+        if (field === 'items' || field === 'line_items') {
+            const sanitizedItems = (value || []).map(it => {
+                const isHundredPct = Number(it.discount_percent ?? it.discount ?? 0) >= 100 ||
+                                     Number(it.scheme_discount ?? it.sch_disc ?? 0) >= 100;
+                const tvVal = (isHundredPct || safeNum(it.taxable_value) < 0) ? 0 : Math.max(0, safeNum(it.taxable_value));
+                return { ...it, taxable_value: tvVal };
+            });
+            const sumTv = Number(sanitizedItems.reduce((acc, it) => acc + safeNum(it.taxable_value), 0).toFixed(2));
+            updated.items = sanitizedItems;
+            updated.line_items = sanitizedItems;
+            updated.taxableAmount = sumTv;
+            updated.total_taxable = sumTv;
+
+            const cgst = safeNum(updated.taxBreakdown?.cgst ?? updated.total_cgst);
+            const sgst = safeNum(updated.taxBreakdown?.sgst ?? updated.total_sgst);
+            const igst = safeNum(updated.taxBreakdown?.igst ?? updated.total_igst);
+            const roundOff = safeNum(updated.roundoffAmount ?? updated.round_off);
+            const calculatedTotal = Number((sumTv + cgst + sgst + igst + roundOff).toFixed(2));
+
+            const targetPrinted = updated.printed_grand_total
+                ? safeNum(updated.printed_grand_total)
+                : (updated.printedGrandTotal ? safeNum(updated.printedGrandTotal) : null);
+
+            const matched = (targetPrinted !== null && targetPrinted > 0)
+                ? Math.abs(calculatedTotal - targetPrinted) <= 0.10
+                : true;
+
+            updated.totalAmount = calculatedTotal;
+            updated.grand_total = calculatedTotal;
+            updated.finalPayableTotal = calculatedTotal;
+            updated.mathDifference = matched ? 0 : Math.abs(Number((calculatedTotal - (targetPrinted || calculatedTotal)).toFixed(2)));
+            updated.verificationState = matched ? 'valid' : 'needs_review';
+            updated.verification_state = matched ? 'verified' : 'math_error';
+        }
+
+        if (field === 'taxableAmount' || field === 'total_taxable') {
+            const numVal = safeNum(value);
+            const cgst = safeNum(updated.taxBreakdown?.cgst ?? updated.total_cgst);
+            const sgst = safeNum(updated.taxBreakdown?.sgst ?? updated.total_sgst);
+            const igst = safeNum(updated.taxBreakdown?.igst ?? updated.total_igst);
+            const roundOff = safeNum(updated.roundoffAmount ?? updated.round_off);
+            const calculatedTotal = Number((numVal + cgst + sgst + igst + roundOff).toFixed(2));
+
+            const targetPrinted = updated.printed_grand_total
+                ? safeNum(updated.printed_grand_total)
+                : (updated.printedGrandTotal ? safeNum(updated.printedGrandTotal) : null);
+
+            const matched = (targetPrinted !== null && targetPrinted > 0)
+                ? Math.abs(calculatedTotal - targetPrinted) <= 0.10
+                : true;
+
+            updated.totalAmount = calculatedTotal;
+            updated.grand_total = calculatedTotal;
+            updated.finalPayableTotal = calculatedTotal;
+            updated.mathDifference = matched ? 0 : Math.abs(Number((calculatedTotal - (targetPrinted || calculatedTotal)).toFixed(2)));
+            updated.verificationState = matched ? 'valid' : 'needs_review';
+            updated.verification_state = matched ? 'verified' : 'math_error';
+        }
+
+        if (field === 'totalAmount' || field === 'finalPayableTotal' || field === 'grand_total') {
+            const numVal = safeNum(value);
+            const targetPrinted = updated.printed_grand_total
+                ? safeNum(updated.printed_grand_total)
+                : (updated.printedGrandTotal ? safeNum(updated.printedGrandTotal) : null);
+
+            const matched = (targetPrinted !== null && targetPrinted > 0)
+                ? Math.abs(numVal - targetPrinted) <= 0.10
+                : true;
+
+            updated.mathDifference = matched ? 0 : Math.abs(Number((numVal - (targetPrinted || numVal)).toFixed(2)));
+            updated.verificationState = matched ? 'valid' : 'needs_review';
+            updated.verification_state = matched ? 'verified' : 'math_error';
+        }
+
         setActiveReviewInvoice(updated);
 
         // Also update in the main invoices array so changes persist
         setInvoices(prev => prev.map(inv => inv.id === updated.id ? updated : inv));
     };
+
+    // Section D: Dynamic Tax Allocation & Instant Recalculation
+    const handleTaxChange = (field, rawVal) => {
+        if (!activeReviewInvoice) return;
+        const numVal = rawVal === '' ? 0 : (parseFloat(rawVal) || 0);
+
+        const currentCgst = field === 'cgst' ? numVal : safeNum(activeReviewInvoice.taxBreakdown?.cgst ?? activeReviewInvoice.total_cgst);
+        const currentSgst = field === 'sgst' ? numVal : safeNum(activeReviewInvoice.taxBreakdown?.sgst ?? activeReviewInvoice.total_sgst);
+        const currentIgst = field === 'igst' ? numVal : safeNum(activeReviewInvoice.taxBreakdown?.igst ?? activeReviewInvoice.total_igst);
+        const currentRoundOff = (field === 'round_off' || field === 'roundoffAmount') ? numVal : safeNum(activeReviewInvoice.roundoffAmount ?? activeReviewInvoice.round_off);
+
+        const taxable = safeNum(activeReviewInvoice.taxableAmount ?? activeReviewInvoice.total_taxable);
+        const newTotalTax = Number((currentCgst + currentSgst + currentIgst).toFixed(2));
+        const newNetTotal = Number((taxable + newTotalTax + currentRoundOff).toFixed(2));
+
+        const targetPrinted = activeReviewInvoice.printed_grand_total
+            ? safeNum(activeReviewInvoice.printed_grand_total)
+            : (activeReviewInvoice.printedGrandTotal ? safeNum(activeReviewInvoice.printedGrandTotal) : null);
+
+        const matched = (targetPrinted !== null && targetPrinted > 0)
+            ? Math.abs(newNetTotal - targetPrinted) <= 0.10
+            : true;
+
+        const updated = {
+            ...activeReviewInvoice,
+            taxBreakdown: {
+                cgst: field === 'cgst' ? (rawVal === '' ? '' : numVal) : (activeReviewInvoice.taxBreakdown?.cgst ?? 0),
+                sgst: field === 'sgst' ? (rawVal === '' ? '' : numVal) : (activeReviewInvoice.taxBreakdown?.sgst ?? 0),
+                igst: field === 'igst' ? (rawVal === '' ? '' : numVal) : (activeReviewInvoice.taxBreakdown?.igst ?? 0)
+            },
+            total_cgst: currentCgst,
+            total_sgst: currentSgst,
+            total_igst: currentIgst,
+            roundoffAmount: (field === 'round_off' || field === 'roundoffAmount') ? (rawVal === '' ? '' : numVal) : (activeReviewInvoice.roundoffAmount ?? 0),
+            round_off: currentRoundOff,
+            totalAmount: newNetTotal,
+            grand_total: newNetTotal,
+            finalPayableTotal: newNetTotal,
+            mathDifference: matched ? 0 : Math.abs(Number((newNetTotal - (targetPrinted || newNetTotal)).toFixed(2))),
+            verificationState: matched ? 'valid' : 'needs_review',
+            verification_state: matched ? 'verified' : 'needs_review'
+        };
+
+        setActiveReviewInvoice(updated);
+        setInvoices(prev => prev.map(inv => inv.id === updated.id ? updated : inv));
+    };
+
+    // Dynamic math reconciliation and verification state update on manual edits
+    useEffect(() => {
+        if (!activeReviewInvoice) return;
+
+        const taxableAmount = Number(activeReviewInvoice.taxableAmount ?? activeReviewInvoice.total_taxable ?? 0);
+        const cgst = Number(activeReviewInvoice.taxBreakdown?.cgst ?? activeReviewInvoice.total_cgst ?? 0);
+        const sgst = Number(activeReviewInvoice.taxBreakdown?.sgst ?? activeReviewInvoice.total_sgst ?? 0);
+        const igst = Number(activeReviewInvoice.taxBreakdown?.igst ?? activeReviewInvoice.total_igst ?? 0);
+        const roundoffAmount = Number(activeReviewInvoice.roundoffAmount ?? activeReviewInvoice.round_off ?? 0);
+
+        // 2. Automatically calculate the new sum:
+        const calculatedTotal = Number((taxableAmount + cgst + sgst + igst + roundoffAmount).toFixed(2));
+
+        // 4. Compare this calculatedTotal against original printed_grand_total extracted from document.
+        // Account for Javascript floating-point math: Math.abs(calculatedTotal - printed_grand_total) <= 0.10
+        const rawPrinted = activeReviewInvoice.printed_grand_total ?? activeReviewInvoice.printedGrandTotal;
+        const printed_grand_total = (rawPrinted !== null && rawPrinted !== undefined && rawPrinted !== '')
+            ? safeNum(rawPrinted)
+            : null;
+
+        const target = (printed_grand_total !== null && printed_grand_total > 0) ? printed_grand_total : calculatedTotal;
+        const diff = Math.abs(calculatedTotal - target);
+        const isBalanced = diff <= 0.10;
+
+        const targetVerification = isBalanced ? 'valid' : 'needs_review';
+        const targetVerificationCode = isBalanced ? 'verified' : (activeReviewInvoice.verification_state === 'extracting' ? 'extracting' : 'math_error');
+        const targetMathDiff = isBalanced ? 0 : Number(diff.toFixed(2));
+
+        const currentTotal = safeNum(activeReviewInvoice.totalAmount);
+        const currentVerification = activeReviewInvoice.verificationState;
+        const currentMathDiff = activeReviewInvoice.mathDifference;
+
+        const needsUpdate =
+            Math.abs(currentTotal - calculatedTotal) > 0.001 ||
+            (isBalanced && (currentVerification !== 'valid' && currentVerification !== 'verified')) ||
+            (isBalanced && currentMathDiff !== 0) ||
+            (!isBalanced && (currentVerification === 'valid' || currentVerification === 'verified'));
+            (isBalanced && currentMathDiff !== 0) ||
+            (!isBalanced && currentVerification === 'valid');
+
+        if (needsUpdate) {
+            const updated = {
+                ...activeReviewInvoice,
+                totalAmount: calculatedTotal,
+                grand_total: calculatedTotal,
+                finalPayableTotal: calculatedTotal,
+                mathDifference: targetMathDiff,
+                math_difference: targetMathDiff,
+                verificationState: targetVerification,
+                verification_state: targetVerificationCode
+            };
+
+            setActiveReviewInvoice(updated);
+            setInvoices(prev => prev.map(inv => inv.id === updated.id ? updated : inv));
+        }
+    }, [
+        activeReviewInvoice?.id,
+        activeReviewInvoice?.taxBreakdown?.cgst,
+        activeReviewInvoice?.taxBreakdown?.sgst,
+        activeReviewInvoice?.taxBreakdown?.igst,
+        activeReviewInvoice?.roundoffAmount,
+        activeReviewInvoice?.round_off,
+        activeReviewInvoice?.taxableAmount,
+        activeReviewInvoice?.total_taxable,
+        activeReviewInvoice?.printed_grand_total,
+        activeReviewInvoice?.printedGrandTotal
+    ]);
 
     const saveVendorRule = async (rawVendor, newLedger, gstin) => {
         if (!rawVendor || !newLedger) return;
@@ -956,6 +1146,23 @@ function App() {
     const computedTotalTax = activeReviewInvoice ? safeNum(activeReviewInvoice.taxBreakdown?.cgst) + safeNum(activeReviewInvoice.taxBreakdown?.sgst) + safeNum(activeReviewInvoice.taxBreakdown?.igst) : 0;
     const computedNetTotal = activeReviewInvoice ? safeNum(activeReviewInvoice.taxableAmount) + computedTotalTax + safeNum(activeReviewInvoice.roundoffAmount) : 0;
 
+    const targetPrintedGrandTotal = activeReviewInvoice ? (
+        activeReviewInvoice.printed_grand_total
+            ? safeNum(activeReviewInvoice.printed_grand_total)
+            : (activeReviewInvoice.printedGrandTotal ? safeNum(activeReviewInvoice.printedGrandTotal) : null)
+    ) : null;
+
+    const isMathValid = activeReviewInvoice ? (
+        activeReviewInvoice.verificationState === 'valid' ||
+        activeReviewInvoice.verificationState === 'verified' ||
+        activeReviewInvoice.mathDifference === 0 ||
+        (targetPrintedGrandTotal !== null && targetPrintedGrandTotal > 0
+            ? Math.abs(computedNetTotal - targetPrintedGrandTotal) <= 0.10
+            : Math.abs(computedNetTotal - safeNum(activeReviewInvoice.totalAmount)) <= 0.10)
+    ) : true;
+
+    const hasMathMismatch = activeReviewInvoice ? !isMathValid : false;
+
     // Save Changes — persist edits to DB and regenerate Tally XML server-side
     const handleSaveChanges = async () => {
         if (!activeReviewInvoice || isSaving) return;
@@ -1002,6 +1209,7 @@ function App() {
     const handleApproveAndNext = async () => {
         if (!activeReviewInvoice) return;
 
+        const currentInvoiceId = activeReviewInvoice.id;
         const dateVal = activeReviewInvoice.invoiceDate || activeReviewInvoice.invoice_date || activeReviewInvoice.date || '';
         const payload = {
             ...activeReviewInvoice,
@@ -1020,17 +1228,6 @@ function App() {
                 .replace(/<REFERENCEDATE>[\s\S]*?<\/REFERENCEDATE>/gi, `<REFERENCEDATE>${formatted}</REFERENCEDATE>`);
         }
 
-        // Immediately update the main parent invoices state
-        handleUpdateInvoice(payload);
-
-        // Advance to next invoice in queue needing review
-        const remaining = invoices.filter(i => i.id !== payload.id && i.verificationState !== 'verified' && i.verification_state !== 'verified');
-        if (remaining.length > 0) {
-            setActiveReviewInvoice(remaining[0]);
-        } else {
-            setActiveReviewInvoice(null);
-        }
-
         // Persist to DB and regenerate XML server-side asynchronously
         try {
             const token = await getToken();
@@ -1043,17 +1240,50 @@ function App() {
                 body: JSON.stringify(payload)
             });
             const result = await response.json();
-            if (result.success && result.data) {
+            if (result.success) {
                 const updatedData = {
-                    ...result.data,
+                    ...(result.data || payload),
                     verificationState: 'verified',
                     verification_state: 'verified',
-                    invoiceDate: parseIndianDateToISO(result.data.invoiceDate || result.data.invoice_date || result.data.date || '')
+                    invoiceDate: parseIndianDateToISO(result.data?.invoiceDate || result.data?.invoice_date || result.data?.date || payload.invoiceDate || '')
                 };
                 handleUpdateInvoice(updatedData);
+
+                // Filter the global invoices array for items where verificationState === 'needs_review'
+                const needsReviewQueue = invoices.filter(i => i.verificationState === 'needs_review' || i.verification_state === 'needs_review');
+
+                // Find the index of the current invoice
+                const currentIndex = needsReviewQueue.findIndex(i => i.id === currentInvoiceId);
+
+                // If there is a next invoice in the needs_review queue, navigate directly to /audit/${nextInvoiceId}
+                let nextInvoice = null;
+                if (currentIndex !== -1 && currentIndex + 1 < needsReviewQueue.length) {
+                    nextInvoice = needsReviewQueue[currentIndex + 1];
+                } else {
+                    const remainingQueue = needsReviewQueue.filter(i => i.id !== currentInvoiceId);
+                    if (remainingQueue.length > 0) {
+                        nextInvoice = remainingQueue[0];
+                    }
+                }
+
+                if (nextInvoice) {
+                    setActiveReviewInvoice(nextInvoice);
+                    if (typeof window !== 'undefined' && window.history) {
+                        window.history.pushState({}, '', `/audit/${nextInvoice.id}`);
+                    }
+                } else {
+                    // Only navigate to the home dashboard (/) if the queue is completely empty
+                    setActiveReviewInvoice(null);
+                    if (typeof window !== 'undefined' && window.history) {
+                        window.history.pushState({}, '', '/');
+                    }
+                }
+            } else {
+                setToast({ message: result.error || 'Failed to save changes.', type: 'error' });
             }
         } catch (err) {
             console.error('Approve and next persist error:', err);
+            setToast({ message: 'Network error — could not save changes.', type: 'error' });
         }
     };
 
@@ -1547,14 +1777,8 @@ function App() {
                                                     <input
                                                         type="date"
                                                         className="w-full bg-white border border-slate-200 rounded px-2 py-1 text-[13px] font-mono font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                                                        value={parseIndianDateToISO(activeReviewInvoice?.invoice_date || activeReviewInvoice?.date || activeReviewInvoice?.rawDate || activeReviewInvoice?.invoiceDate) || ''}
-                                                        onChange={(e) => {
-                                                            const val = e.target.value;
-                                                            handleInvoiceChange('invoice_date', val);
-                                                            handleInvoiceChange('date', val);
-                                                            handleInvoiceChange('invoiceDate', val);
-                                                            handleInvoiceChange('rawDate', val);
-                                                        }}
+                                                        value={parseIndianDateToISO(activeReviewInvoice?.invoice_date || activeReviewInvoice?.date || activeReviewInvoice?.invoiceDate || activeReviewInvoice?.rawDate) || ''}
+                                                        onChange={(e) => handleInvoiceChange('invoice_date', e.target.value)}
                                                     />
                                                     <p className="text-[11px] font-mono text-slate-500 mt-1">
                                                         {activeReviewInvoice?.invoice_date || activeReviewInvoice?.date || activeReviewInvoice?.rawDate || 'Not Extracted'}
@@ -1684,7 +1908,7 @@ function App() {
                                                                     <div className="text-[10px] text-slate-400 font-mono">Ledger: {activeReviewInvoice?.tallyLedgerName || 'Purchase Account'}</div>
                                                                 </td>
                                                                 <td className="px-2 py-2 text-center text-slate-600 font-mono">
-                                                                    <input type="text" className="w-full bg-white border border-slate-200 rounded px-1 py-0.5 text-center focus:outline-none focus:ring-1 focus:ring-emerald-500 text-xs" value={activeReviewInvoice?.hsnCode || ''} onChange={(e) => handleInvoiceChange('hsnCode', e.target.value)} placeholder="HSN" />
+                                                                    <input type="text" className="w-full bg-white border border-slate-200 rounded px-1 py-0.5 text-center focus:outline-none focus:ring-1 focus:ring-emerald-500 text-xs" value={activeReviewInvoice?.hsn_code || activeReviewInvoice?.hsnCode || ''} onChange={(e) => { handleInvoiceChange('hsn_code', e.target.value); handleInvoiceChange('hsnCode', e.target.value); }} placeholder="HSN" />
                                                                 </td>
                                                                 <td className="px-2 py-2 text-center">
                                                                     {(() => {
@@ -1715,7 +1939,12 @@ function App() {
                                                                 </td>
                                                             </tr>
                                                         ) : (
-                                                            activeReviewInvoice.items.map((item, index) => (
+                                                            activeReviewInvoice.items.map((item, index) => {
+                                                                const isHundredPct = Number(item.discount_percent ?? item.discount ?? 0) >= 100 ||
+                                                                                     Number(item.scheme_discount ?? item.sch_disc ?? 0) >= 100;
+                                                                const rawTv = safeNum(item.taxable_value);
+                                                                const clampedTv = (isHundredPct || rawTv < 0) ? 0 : rawTv;
+                                                                return (
                                                                 <tr key={index}>
                                                                     <td className="px-3 py-2 font-sans font-medium text-slate-800">
                                                                         <input type="text" className="w-full bg-white border border-slate-200 rounded px-1 py-0.5 mb-1 focus:outline-none focus:ring-1 focus:ring-emerald-500 text-xs" value={item.description || ''} onChange={(e) => {
@@ -1726,9 +1955,9 @@ function App() {
                                                                         <div className="text-[10px] text-slate-400 font-mono">Ledger: {activeReviewInvoice?.tallyLedgerName || 'Purchase Account'}</div>
                                                                     </td>
                                                                     <td className="px-2 py-2 text-center text-slate-600 font-mono">
-                                                                        <input type="text" className="w-full bg-white border border-slate-200 rounded px-1 py-0.5 text-center focus:outline-none focus:ring-1 focus:ring-emerald-500 text-xs" value={item.hsn_sac || ''} onChange={(e) => {
+                                                                        <input type="text" className="w-full bg-white border border-slate-200 rounded px-1 py-0.5 text-center focus:outline-none focus:ring-1 focus:ring-emerald-500 text-xs" value={item.hsn_code || ''} onChange={(e) => {
                                                                             const newItems = [...(activeReviewInvoice.items || [])];
-                                                                            newItems[index] = { ...newItems[index], hsn_sac: e.target.value };
+                                                                            newItems[index] = { ...newItems[index], hsn_code: e.target.value, hsn_sac: e.target.value };
                                                                             handleInvoiceChange('items', newItems);
                                                                         }} placeholder="HSN" />
                                                                     </td>
@@ -1739,7 +1968,7 @@ function App() {
                                                                             if (explicitRate != null && safeNum(explicitRate) > 0) {
                                                                                 rateVal = safeNum(explicitRate);
                                                                             } else {
-                                                                                const tv = safeNum(item.taxable_value);
+                                                                                const tv = clampedTv;
                                                                                 const itemTax = safeNum(item.gst_amount) || (safeNum(item.cgst_amount) + safeNum(item.sgst_amount) + safeNum(item.igst_amount));
                                                                                 const calc = tv > 0 && itemTax > 0 ? Math.round((itemTax / tv) * 100) : 0;
                                                                                 if (calc > 0) rateVal = calc;
@@ -1784,14 +2013,22 @@ function App() {
                                                                         }} placeholder="Rate" />
                                                                     </td>
                                                                     <td className="px-3 py-2 text-right font-semibold text-slate-900 font-mono">
-                                                                        <input type="number" className="w-24 bg-white border border-slate-200 rounded px-1 py-0.5 text-right focus:outline-none focus:ring-1 focus:ring-emerald-500 text-xs" value={item.taxable_value || ''} onChange={(e) => {
-                                                                            const newItems = [...(activeReviewInvoice.items || [])];
-                                                                            newItems[index] = { ...newItems[index], taxable_value: safeNum(e.target.value) };
-                                                                            handleInvoiceChange('items', newItems);
-                                                                        }} />
+                                                                        <input
+                                                                            type="number"
+                                                                            step="0.01"
+                                                                            className="w-24 bg-white border border-slate-200 rounded px-1 py-0.5 text-right focus:outline-none focus:ring-1 focus:ring-emerald-500 text-xs"
+                                                                            value={clampedTv}
+                                                                            onChange={(e) => {
+                                                                                const newItems = [...(activeReviewInvoice.items || [])];
+                                                                                const val = Math.max(0, safeNum(e.target.value));
+                                                                                newItems[index] = { ...newItems[index], taxable_value: isHundredPct ? 0 : val };
+                                                                                handleInvoiceChange('items', newItems);
+                                                                            }}
+                                                                        />
                                                                     </td>
                                                                 </tr>
-                                                            ))
+                                                            );
+                                                        })
                                                         )}
                                                     </tbody>
                                                 </table>
@@ -1799,76 +2036,27 @@ function App() {
                                         </div>
 
                                         {/* Section D: Tax Allocation & Math Check */}
-                                        <div
-                                            onMouseEnter={() => setActiveHoverSection('tax')}
-                                            onMouseLeave={() => setActiveHoverSection(null)}
-                                            className={`p-4 rounded-xl border transition-all cursor-pointer ${activeHoverSection === 'tax'
-                                                    ? 'bg-amber-50/60 border-amber-300 shadow-md ring-2 ring-amber-400/30'
-                                                    : 'bg-white border-slate-200/80 shadow-xs hover:border-slate-300'
-                                                }`}
-                                        >
-                                            <div className="flex items-center justify-between mb-3">
-                                                <div className="flex items-center gap-2">
-                                                    <span className="material-symbols-outlined text-[18px] text-amber-600">calculate</span>
-                                                    <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider">Section D: Tax Allocation & Math Check</h4>
-                                                </div>
-                                            </div>
-
-                                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono mb-2.5">
-                                                <div className="bg-slate-50 p-2 rounded-lg border border-slate-200/70">
-                                                    <span className="text-[10px] text-slate-400 block font-sans">CGST</span>
-                                                    <input type="number" className="w-full bg-white border border-slate-200 rounded px-1 py-0.5 font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-amber-500 text-xs" value={activeReviewInvoice?.taxBreakdown?.cgst || ''} onChange={(e) => handleInvoiceChange('taxBreakdown.cgst', safeNum(e.target.value))} />
-                                                </div>
-                                                <div className="bg-slate-50 p-2 rounded-lg border border-slate-200/70">
-                                                    <span className="text-[10px] text-slate-400 block font-sans">SGST</span>
-                                                    <input type="number" className="w-full bg-white border border-slate-200 rounded px-1 py-0.5 font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-amber-500 text-xs" value={activeReviewInvoice?.taxBreakdown?.sgst || ''} onChange={(e) => handleInvoiceChange('taxBreakdown.sgst', safeNum(e.target.value))} />
-                                                </div>
-                                                <div className="bg-slate-50 p-2 rounded-lg border border-slate-200/70">
-                                                    <span className="text-[10px] text-slate-400 block font-sans">IGST</span>
-                                                    <input type="number" className="w-full bg-white border border-slate-200 rounded px-1 py-0.5 font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-amber-500 text-xs" value={activeReviewInvoice?.taxBreakdown?.igst || ''} onChange={(e) => handleInvoiceChange('taxBreakdown.igst', safeNum(e.target.value))} />
-                                                </div>
-                                                <div className="bg-slate-50 p-2 rounded-lg border border-slate-200/70">
-                                                    <span className="text-[10px] text-slate-400 block font-sans">Round-Off</span>
-                                                    <input type="number" step="0.01" className="w-full bg-white border border-slate-200 rounded px-1 py-0.5 font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-amber-500 text-xs" value={activeReviewInvoice?.roundoffAmount || ''} onChange={(e) => handleInvoiceChange('roundoffAmount', safeNum(e.target.value))} />
-                                                </div>
-                                            </div>
-
-                                            {/* Tally Math Check Formula Breakdown Bar */}
-                                            <div className="bg-slate-100/90 px-3 py-2 rounded-lg border border-slate-200 mb-2.5 flex items-center justify-between text-[11px] font-mono text-slate-600">
-                                                <div className="flex items-center gap-1.5 flex-wrap">
-                                                    <span>Taxable ({formatINR(activeReviewInvoice?.taxableAmount)})</span>
-                                                    <span>+</span>
-                                                    <span>Taxes ({formatINR(computedTotalTax)})</span>
-                                                    <span>{activeReviewInvoice?.roundoffAmount >= 0 ? '+' : ''}</span>
-                                                    <span>RoundOff ({formatINR(activeReviewInvoice?.roundoffAmount)})</span>
-                                                </div>
-                                                <div className="font-bold text-slate-900">
-                                                    = {formatINR(computedNetTotal)}
-                                                </div>
-                                            </div>
-
-                                            <div className="bg-blue-50 border border-blue-200 text-slate-900 p-3 rounded-lg flex items-center justify-between font-mono">
-                                                <div>
-                                                    <span className="text-[10px] text-slate-500 font-semibold uppercase tracking-wider block font-sans">Final Payable Total</span>
-                                                    <input type="number" className="w-32 bg-white border border-blue-300 rounded px-2 py-1 text-base font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 mt-1" value={activeReviewInvoice?.totalAmount || ''} onChange={(e) => handleInvoiceChange('totalAmount', safeNum(e.target.value))} />
-                                                </div>
-                                                <div className="text-right font-sans">
-                                                    <button type="button" onClick={handleSaveChanges} disabled={isSaving} className="bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white px-4 py-1.5 rounded-lg text-xs font-semibold shadow-sm transition-colors flex items-center gap-1.5 mb-1 ml-auto">
-                                                        <span className={`material-symbols-outlined text-[16px] ${isSaving ? 'animate-spin' : ''}`}>{isSaving ? 'sync' : 'save'}</span>
-                                                        {isSaving ? 'Saving...' : 'Save Changes'}
-                                                    </button>
-                                                    {computedNetTotal === safeNum(activeReviewInvoice?.totalAmount) ? (
-                                                        <span className="text-[11px] font-semibold text-emerald-700 flex items-center justify-end gap-1 px-1 mt-1">
-                                                            <span className="material-symbols-outlined text-[14px]">check_circle</span> Math Verified
-                                                        </span>
-                                                    ) : (
-                                                        <span className="text-[11px] font-bold text-rose-600 flex items-center justify-end gap-1 px-1 mt-1">
-                                                            <span className="material-symbols-outlined text-[14px]">warning</span> Math Mismatch: Expected {formatINR(computedNetTotal)}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        </div>
+                                        <TaxAllocationSection
+                                            activeReviewInvoice={activeReviewInvoice}
+                                            onTaxChange={handleTaxChange}
+                                            onTotalAmountChange={(val) => handleInvoiceChange('totalAmount', safeNum(val))}
+                                            onSaveChanges={handleSaveChanges}
+                                            isSaving={isSaving}
+                                            formatINR={formatINR}
+                                            safeNum={safeNum}
+                                            activeHoverSection={activeHoverSection}
+                                            setActiveHoverSection={setActiveHoverSection}
+                                            onVerificationChange={({ verificationState, mathDifference }) => {
+                                                setActiveReviewInvoice(prev => prev ? ({
+                                                    ...prev,
+                                                    verificationState,
+                                                    verification_state: verificationState === 'valid' ? 'verified' : 'needs_review',
+                                                    mathDifference,
+                                                    math_difference: mathDifference
+                                                }) : prev);
+                                            }}
+                                            onApproveAndNext={handleApproveAndNext}
+                                        />
 
                                         {/* Audit Review Bottom Dock */}
                                         <div className="bg-white border border-slate-200/80 p-4 rounded-xl shadow-xs flex items-center justify-between">
@@ -1892,7 +2080,13 @@ function App() {
                                                 <button
                                                     type="button"
                                                     onClick={handleApproveAndNext}
-                                                    className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+                                                    disabled={hasMathMismatch}
+                                                    title={hasMathMismatch ? `Please balance taxes to match expected total (${formatINR(targetPrintedGrandTotal || computedNetTotal)}) before approving.` : 'Approve and advance to next invoice'}
+                                                    className={`px-5 py-2 rounded-lg text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors ${
+                                                        hasMathMismatch
+                                                            ? 'bg-slate-300 text-slate-500 cursor-not-allowed opacity-60'
+                                                            : 'bg-blue-600 hover:bg-blue-700 cursor-pointer'
+                                                    }`}
                                                 >
                                                     <span className="material-symbols-outlined text-[16px]">check_circle</span>
                                                     <span>Approve & Next Invoice</span>
@@ -1934,61 +2128,12 @@ function App() {
                                     {/* Main Viewport Content */}
                                     <div className="px-5 space-y-4">
 
-                                        {/* TOP SECTION: Drag-and-Drop Ingestion Zone */}
-                                        <section aria-label="Invoice Ingestion Area">
-                                            <div
-                                                onDragOver={handleDragOver}
-                                                onDragLeave={handleDragLeave}
-                                                onDrop={handleDrop}
-                                                onClick={() => !isUploading && fileInputRef.current && fileInputRef.current.click()}
-                                                className={`group relative border border-dashed ${isFileDragging ? 'border-blue-500 bg-blue-50/50' : 'border-slate-300 hover:border-slate-400 bg-white'} ${isUploading ? 'opacity-85 pointer-events-none' : ''} transition-all py-5 px-6 text-center rounded-xl shadow-2xs cursor-pointer flex flex-col items-center justify-center`}
-                                            >
-                                                <div className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-colors mb-2 ${isUploading ? 'bg-blue-50 border-blue-200 text-blue-600' : 'bg-slate-100 border-slate-200/80 text-slate-500 group-hover:text-slate-800 group-hover:bg-slate-200/60'}`}>
-                                                    {isUploading ? (
-                                                        <span className="material-symbols-outlined text-[20px] animate-spin">sync</span>
-                                                    ) : (
-                                                        <span className="material-symbols-outlined text-[20px]">cloud_upload</span>
-                                                    )}
-                                                </div>
-                                                <h2 className="text-xs font-semibold text-slate-800 tracking-tight">
-                                                    {isUploading ? 'Uploading & analyzing invoices with Gemini AI...' : 'Drag and drop invoice PDFs or images here (PNG, JPG, PDF up to 200MB)'}
-                                                </h2>
-                                                <div className="mt-3 flex items-center justify-center gap-3">
-                                                    <button
-                                                        type="button"
-                                                        disabled={isUploading}
-                                                        onClick={(e) => { e.stopPropagation(); if (!isUploading && fileInputRef.current) fileInputRef.current.click(); }}
-                                                        className={`px-3.5 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 shadow-xs transition-colors ${isUploading ? 'bg-slate-400 text-white cursor-not-allowed' : 'bg-slate-900 text-white hover:bg-slate-800'}`}
-                                                    >
-                                                        {isUploading ? (
-                                                            <>
-                                                                <span className="material-symbols-outlined text-[15px] animate-spin">sync</span>
-                                                                <span>Extracting Invoices...</span>
-                                                            </>
-                                                        ) : (
-                                                            <>
-                                                                <span className="material-symbols-outlined text-[15px]">folder_open</span>
-                                                                <span>Browse Invoice Files</span>
-                                                            </>
-                                                        )}
-                                                    </button>
-                                                    <div className="flex items-center gap-1 text-[11px] text-slate-400 bg-slate-50 px-2.5 py-1 rounded-md border border-slate-200/70">
-                                                        <span className="material-symbols-outlined text-[13px] text-slate-400">keyboard</span>
-                                                        <span>Press</span>
-                                                        <kbd className="px-1 py-0.2 rounded bg-white border border-slate-200 font-mono text-[10px] font-semibold text-slate-600 shadow-2xs">Ctrl+U</kbd>
-                                                    </div>
-                                                </div>
-                                                <input
-                                                    type="file"
-                                                    ref={fileInputRef}
-                                                    onChange={(e) => handleFileUpload(e.target.files)}
-                                                    multiple
-                                                    disabled={isUploading}
-                                                    accept=".pdf,.png,.jpg,.jpeg,.webp"
-                                                    className="sr-only"
-                                                />
-                                            </div>
-                                        </section>
+                                        {/* TOP SECTION: Ingestion Workbench with Preview Thumbnail & 90° Canvas Rotation */}
+                                        <InvoiceWorkbench
+                                            onUpload={handleFileUpload}
+                                            isUploading={isUploading}
+                                            fileInputRef={fileInputRef}
+                                        />
 
                                         {/* ERROR ALERT BANNER */}
                                         {errorAlert && (

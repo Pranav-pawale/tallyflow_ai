@@ -9,6 +9,7 @@ const { GoogleGenerativeAI } = require('@google/generative-ai');
 const path = require('path');
 const fs = require('fs');
 const sqlite3 = require('sqlite3').verbose();
+const sharp = require('sharp');
 
 const db = new sqlite3.Database('./database.sqlite', (err) => {
     if (err) {
@@ -964,6 +965,7 @@ function auditInvoiceData(raw = {}) {
         const uom = String(item.uom || item.unit || 'Nos').trim() || 'Nos';
         let rate = Number(item.rate ?? 0);
         const disc = Number(item.discount_percent ?? item.discount ?? 0);
+        const schemeDisc = Number(item.scheme_discount ?? item.sch_disc ?? item.scheme_disc_percent ?? item.sch_disc_percent ?? 0);
         const discAmt = Number(item.discount_amount ?? item.discountAmount ?? 0);
         let tv = Number(item.taxable_value ?? item.taxableValue ?? item.net_amount ?? item.netAmount ?? 0);
 
@@ -979,34 +981,83 @@ function auditInvoiceData(raw = {}) {
             gstRate = VALID_GST_SLABS.reduce((prev, curr) => Math.abs(curr - gstRate) < Math.abs(prev - gstRate) ? curr : prev);
         }
 
-        // RESTORED: Inclusive Rate vs Exclusive Rate Triangle Check
-        if (rate <= 0 && tv > 0 && qty > 0) {
-            rate = round2((tv + discAmt) / (qty * (1 - disc / 100)));
-        }
-        const expectedTv = round2(qty * rate * (1 - disc / 100) - discAmt);
-        if (tv > 0 && rate > 0) {
-            if (Math.abs(expectedTv - tv) > 0.15) {
-                // If expected doesn't match printed, check if vendor baked GST into the rate
-                if (gstRate > 0 && Math.abs(round2(qty * (rate / (1 + gstRate / 100)) * (1 - disc / 100) - discAmt) - tv) <= 0.15) {
-                    rate = round2(rate / (1 + gstRate / 100));
-                }
+        const isHundredPercentDiscount = disc >= 100 || schemeDisc >= 100;
+
+        if (isHundredPercentDiscount) {
+            tv = 0;
+        } else {
+            // RESTORED: Inclusive Rate vs Exclusive Rate Triangle Check
+            if (rate <= 0 && tv > 0 && qty > 0) {
+                rate = round2((tv + discAmt) / (qty * (1 - disc / 100)));
             }
-        } else if (tv <= 0 && qty > 0 && rate > 0) {
-            tv = expectedTv;
+            const expectedTv = round2(qty * rate * (1 - disc / 100) - discAmt);
+            if (tv > 0 && rate > 0) {
+                if (Math.abs(expectedTv - tv) > 0.15) {
+                    // If expected doesn't match printed, check if vendor baked GST into the rate
+                    if (gstRate > 0 && Math.abs(round2(qty * (rate / (1 + gstRate / 100)) * (1 - disc / 100) - discAmt) - tv) <= 0.15) {
+                        rate = round2(rate / (1 + gstRate / 100));
+                    }
+                }
+            } else if (tv <= 0 && qty > 0 && rate > 0) {
+                tv = expectedTv;
+            }
         }
 
-        const itemTaxTotal = round2(tv * (gstRate / 100));
+        // Clamp negative or 100% discounted items to exactly 0 (never negate or allow negative)
+        if (isHundredPercentDiscount || tv < 0) {
+            tv = 0;
+        }
+        tv = Math.max(0, tv);
+
+        const itemTaxTotal = isHundredPercentDiscount ? 0 : round2(tv * (gstRate / 100));
         let cgstAmt = 0, sgstAmt = 0, igstAmt = 0;
         if (isInterState) { igstAmt = itemTaxTotal; }
         else { cgstAmt = round2(itemTaxTotal / 2); sgstAmt = round2(itemTaxTotal / 2); }
 
         return {
             sr_no: srNo, description: desc, hsn_code: hsn, quantity: qty, uom: uom, rate: rate,
-            discount_percent: disc, discount_amount: discAmt, taxable_value: tv, gst_rate: gstRate,
+            discount_percent: disc, scheme_discount: schemeDisc, discount_amount: discAmt, taxable_value: tv, gst_rate: gstRate,
             cgst_amount: cgstAmt, sgst_amount: sgstAmt, igst_amount: igstAmt,
             total_amount: round2(tv + cgstAmt + sgstAmt + igstAmt)
         };
     });
+
+    // Auto-recovery / subtotal check for 100% discounted items / free scheme rows
+    let printedTaxableSubtotal = parseFloat(raw.printed_taxable_subtotal || 0);
+    if (printedTaxableSubtotal <= 0 && Array.isArray(raw.printed_tax_slab_summary) && raw.printed_tax_slab_summary.length > 0) {
+        printedTaxableSubtotal = round2(raw.printed_tax_slab_summary.reduce((s, slab) => s + Number(slab.taxable_value || 0), 0));
+    }
+
+    let itemsTaxableSum = round2(normalizedLineItems.reduce((acc, it) => acc + (it.taxable_value || 0), 0));
+
+    if (printedTaxableSubtotal > 0 && itemsTaxableSum > printedTaxableSubtotal) {
+        const excess = round2(itemsTaxableSum - printedTaxableSubtotal);
+        const printedDiscAmt = parseFloat(raw.printed_discount_amount ?? raw.discount_amount ?? raw.printed_disc_amt ?? 0);
+
+        const candidateItems = normalizedLineItems.filter(it => 
+            it.discount_percent >= 100 || 
+            it.scheme_discount >= 100 || 
+            (it.taxable_value > 0 && (
+                Math.abs(it.taxable_value - excess) <= 0.15 || 
+                /\b(free|scheme|sch\.?\s*disc)\b/i.test(it.description || '') ||
+                (it.discount_amount > 0 && Math.abs(it.discount_amount - it.taxable_value) <= 0.15)
+            ))
+        );
+
+        const candidateSum = round2(candidateItems.reduce((acc, it) => acc + (it.taxable_value || 0), 0));
+
+        if (Math.abs(excess - candidateSum) <= 0.15 || (printedDiscAmt > 0 && Math.abs(excess - printedDiscAmt) <= 0.15)) {
+            candidateItems.forEach(it => {
+                it.taxable_value = 0;
+                it.cgst_amount = 0;
+                it.sgst_amount = 0;
+                it.igst_amount = 0;
+                it.total_amount = 0;
+            });
+        }
+        // Recalculate itemsTaxableSum cleanly from corrected items (do NOT subtract them twice!)
+        itemsTaxableSum = round2(normalizedLineItems.reduce((acc, it) => acc + (it.taxable_value || 0), 0));
+    }
 
     // 5. Multi-Slab & Tolerance
     const uniqueSlabs = new Set(normalizedLineItems.map(it => it.gst_rate).filter(r => r > 0));
@@ -1026,7 +1077,7 @@ function auditInvoiceData(raw = {}) {
     }
 
     // 7. Pure Accounting Math
-    let itemsTaxableSum = round2(normalizedLineItems.reduce((acc, it) => acc + (it.taxable_value || 0), 0));
+    itemsTaxableSum = round2(normalizedLineItems.reduce((acc, it) => acc + (it.taxable_value || 0), 0));
     const freightCharges = round2(parseFloat(raw.printed_freight_or_other_charges ?? raw.freight_charges ?? 0));
     const calculatedTotalBeforeRoundOff = round2(itemsTaxableSum + totalCgst + totalSgst + totalIgst + freightCharges);
     const printedGrandTotal = parseFloat(raw.printed_grand_total ?? raw.grand_total ?? 0);
@@ -1050,16 +1101,15 @@ function auditInvoiceData(raw = {}) {
     let status = 'verified';
     let mathDiff = balanceDiff;
 
-    if (Math.abs(balanceDiff) <= 0.01) {
+    if (Math.abs(balanceDiff) <= 0.10) {
         mathDiff = 0.0;
-        if (printedGrandTotal > 0 && Math.abs(grandTotal - printedGrandTotal) > 0.05) {
+        if (printedGrandTotal > 0 && Math.abs(grandTotal - printedGrandTotal) > 0.10) {
             const netPayableExpected = round2(grandTotal - globalDiscount - globalCreditNote);
-            if (Math.abs(netPayableExpected - printedGrandTotal) <= 1.00) { status = 'verified'; mathDiff = 0.0; }
+            if (Math.abs(netPayableExpected - printedGrandTotal) <= 0.10) { status = 'verified'; mathDiff = 0.0; }
             else { status = 'math_error'; mathDiff = round2(grandTotal - printedGrandTotal); }
         }
     } else { status = 'math_error'; }
 
-    const printedTaxableSubtotal = parseFloat(raw.printed_taxable_subtotal || 0);
     if (printedTaxableSubtotal > 0 && (printedTaxableSubtotal - itemsTaxableSum) > 10.00) {
         status = 'truncation_error'; mathDiff = round2(printedTaxableSubtotal - itemsTaxableSum);
     }
@@ -1219,11 +1269,11 @@ async function processFileWithGemini(genAI, filePath, mimeType, res = null) {
     9. Reverse Charge: Must be strictly "Yes" or "No".
     10. Null safety: If a text field is absent from the document, output null for text and 0 for numeric fields. Do NOT refuse to extract the document.
     11. Grand Total Validation: Ensure numeric amounts are precise numbers without currency symbols.
+    12. CRITICAL DISCOUNT RULE: If an invoice has both a gross Amount column and an Amt After Disc (or Taxable Value) column, ALWAYS extract taxable_value from Amt After Disc. If a row has a 100% discount (Disc % = 100 or Sch. Disc % = 100), its taxable_value MUST be 0.00 (never negative, and never the gross rate). Check for Scheme Discounts (Sch. Disc %). If a line item has a 100% discount or is marked as a free scheme item, its taxable_value MUST be exactly 0.00. Do not use the base rate as the taxable value for 100% discounted items.
     `;
 
-    // 1. Swap the order: Put the high-daily-limit Lite model FIRST so you don't burn your 20-request cap.
-    // 1. Prioritize the smarter models for dense 30+ item invoices
-    const modelCandidates = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
+    // 1. Prioritize active flash models (3.6 temporarily removed due to quota)
+    const modelCandidates = ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
 
     // 2. Reduce max attempts from 6 to 3 to prevent burning daily quotas on a single bad file
     const maxAttempts = 3;
@@ -1419,29 +1469,59 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
 
         const genAI = new GoogleGenerativeAI(apiKey);
 
-        // Concurrent promise execution for all uploaded files
-        const processedInvoices = await Promise.all(
-            uploadedFiles.map(async (file, i) => {
-                try {
-                    const extractedRaw = await processFileWithGemini(genAI, file.path, file.mimetype, res);
-                    if (res.headersSent) return null;
-                    const audited = auditInvoiceData(extractedRaw);
-                    const savedLedger = await getMappedVendorLedger(orgId, audited.vendor_name);
-                    const finalLedgerName = savedLedger || (audited.vendor_name ? `${audited.vendor_name} Ledger` : 'Sundry Creditors');
-                    const xml = generateTallyXml(audited);
+        // Sequential batch execution for uploaded files with 1500ms delay to prevent 503 overload
+        const processedInvoices = [];
+        for (let i = 0; i < uploadedFiles.length; i++) {
+            const file = uploadedFiles[i];
+            let targetPath = file.path;
+            let orientedPath = null;
+            try {
+                // Robust Sharp pre-processing: Auto-orient based on EXIF or normalize image
+                const originalPath = file.path;
+                if (!file.mimetype || !file.mimetype.includes('pdf')) {
+                    try {
+                        const metadata = await sharp(originalPath).metadata();
 
-                    return {
+                        // If orientation data exists, auto-rotate. 
+                        // If not, we will apply a slight normalization to help the AI.
+                        let imageProcessor = sharp(originalPath);
+
+                        if (metadata.orientation) {
+                            imageProcessor = imageProcessor.rotate(); // Auto-rotate based on EXIF
+                        } else {
+                            // For now, we ensure the image is normalized.
+                            imageProcessor = imageProcessor.normalize();
+                        }
+
+                        const processedBuffer = await imageProcessor.toBuffer();
+                        orientedPath = `${originalPath}_oriented.jpg`;
+                        fs.writeFileSync(orientedPath, processedBuffer);
+                        targetPath = orientedPath;
+                    } catch (sharpErr) {
+                        console.warn(`[Sharp Pre-Processing] Failed to pre-process image ${file.originalname}:`, sharpErr.message);
+                    }
+                }
+
+                const extractedRaw = await processFileWithGemini(genAI, targetPath, file.mimetype, res);
+                if (res.headersSent) return;
+                const audited = auditInvoiceData(extractedRaw);
+                const savedLedger = await getMappedVendorLedger(orgId, audited.vendor_name);
+                const finalLedgerName = savedLedger || (audited.vendor_name ? `${audited.vendor_name} Ledger` : 'Sundry Creditors');
+                const xml = generateTallyXml(audited);
+                const finalFilename = path.basename(targetPath);
+
+                processedInvoices.push({
                         id: `inv_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 7)}`,
                         orgId: orgId || null,
                         userId: userId || null,
                         fileName: file.originalname,
                         fileSize: formatBytes(file.size),
                         fileType: file.mimetype.includes('pdf') ? 'pdf' : 'image',
-                        file_name: file.filename,
-                        filePath: `/uploads/${file.filename}`,
-                        file_path: `/uploads/${file.filename}`,
-                        fileUrl: `/uploads/${file.filename}`,
-                        file_url: `/uploads/${file.filename}`,
+                        file_name: finalFilename,
+                        filePath: `/uploads/${finalFilename}`,
+                        file_path: `/uploads/${finalFilename}`,
+                        fileUrl: `/uploads/${finalFilename}`,
+                        file_url: `/uploads/${finalFilename}`,
 
                         // Full Bookkeeper OCR Schema (Task 1)
                         vendor_name: audited.vendor_name,
@@ -1521,16 +1601,19 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
                         mathDifference: audited.math_difference,
                         tallyXml: xml,
                         uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                    };
+                    });
                 } catch (fileErr) {
                     if (fs.existsSync(file.path)) {
                         fs.unlink(file.path, () => { });
+                    }
+                    if (orientedPath && fs.existsSync(orientedPath)) {
+                        fs.unlink(orientedPath, () => { });
                     }
                     console.error(`Error processing file ${file.originalname}:`, fileErr);
                     if (fileErr.status === 503 || (fileErr.message && (fileErr.message.includes('503') || fileErr.message.includes('temporarily unavailable')))) {
                         throw fileErr;
                     }
-                    return {
+                    processedInvoices.push({
                         id: `inv_${Date.now()}_${i}_err`,
                         orgId: orgId || null,
                         userId: userId || null,
@@ -1554,10 +1637,14 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
                         mathDifference: 0,
                         tallyXml: '',
                         errorText: fileErr.message
-                    };
+                    });
                 }
-            })
-        );
+
+                // Sequential processing 1500ms delay between consecutive files to prevent Gemini 503 errors
+                if (i < uploadedFiles.length - 1) {
+                    await new Promise(resolve => setTimeout(resolve, 1500));
+                }
+            }
 
         if (res.headersSent) return;
 
@@ -1588,6 +1675,8 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
     } catch (err) {
         uploadedFiles.forEach(f => {
             if (fs.existsSync(f.path)) fs.unlink(f.path, () => { });
+            const orientedTemp = `${f.path}_oriented.jpg`;
+            if (fs.existsSync(orientedTemp)) fs.unlink(orientedTemp, () => { });
         });
         console.error('Extraction Error:', err.message);
         if (res.headersSent) return;
