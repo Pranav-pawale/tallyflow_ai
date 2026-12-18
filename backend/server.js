@@ -1,3 +1,5 @@
+const dns = require('dns');
+dns.setDefaultResultOrder('ipv4first');
 require('dotenv').config({ override: true });
 const express = require('express');
 const cors = require('cors');
@@ -1273,7 +1275,7 @@ async function processFileWithGemini(genAI, filePath, mimeType, res = null) {
     `;
 
     // 1. Prioritize active flash models (3.6 temporarily removed due to quota)
-    const modelCandidates = ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
+    const modelCandidates = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"];
 
     // 2. Reduce max attempts from 6 to 3 to prevent burning daily quotas on a single bad file
     const maxAttempts = 3;
@@ -1291,7 +1293,7 @@ async function processFileWithGemini(genAI, filePath, mimeType, res = null) {
         });
 
         try {
-            const result = await model.generateContent([prompt, imagePart]);
+            const result = await model.generateContent([prompt, imagePart], { timeout: 180000 });
             let responseText = result.response.text();
             let parsedData;
             try {
@@ -1342,7 +1344,7 @@ Ensure EVERY single row has its exact printed SL No, quantity, Rate (Excl. GST),
                         const retryResult = await retryModel.generateContent([
                             prompt + "\n\nCRITICAL AUTO-RECOVERY RETRY INSTRUCTION:\n" + retryPrompt,
                             imagePart
-                        ]);
+                        ], { timeout: 180000 });
                         let retryText = retryResult.response.text();
                         let retryJSON;
                         try {
@@ -1389,8 +1391,14 @@ Ensure EVERY single row has its exact printed SL No, quantity, Rate (Excl. GST),
                 err.message.includes('network') ||
                 err.message.includes('ENOTFOUND')
             );
+            const errMsgLower = (err.message || '').toLowerCase();
+            const isTimeoutError = err.name === 'AbortError' ||
+                err.name === 'TimeoutError' ||
+                errMsgLower.includes('aborted') ||
+                errMsgLower.includes('aborterror') ||
+                errMsgLower.includes('timeout');
 
-            if ((is429 || is503 || isNetworkError) && attempt < maxAttempts) {
+            if ((is429 || is503 || isNetworkError || isTimeoutError) && attempt < maxAttempts) {
                 if (is429) {
                     modelIdx++;
                     console.log(`[Gemini AI] Quota 429 encountered on ${currentModelName}. Switching to fallback model: ${modelCandidates[modelIdx % modelCandidates.length]}...`);
@@ -1404,6 +1412,11 @@ Ensure EVERY single row has its exact printed SL No, quantity, Rate (Excl. GST),
                         console.log(`[Gemini AI] 503 / Service Unavailable encountered on ${currentModelName}. Retrying in ${waitTime / 1000}s before fallback...`);
                     }
                     await new Promise(r => setTimeout(r, waitTime));
+                } else if (isTimeoutError) {
+                    modelIdx++;
+                    const waitTime = attempt * 2000;
+                    console.log(`[Gemini AI] Request timeout/abort on ${currentModelName}. Switching to fallback model: ${modelCandidates[modelIdx % modelCandidates.length]} in ${waitTime / 1000}s (attempt ${attempt + 1}/${maxAttempts})...`);
+                    await new Promise(r => setTimeout(r, waitTime));
                 } else if (isNetworkError) {
                     const waitTime = attempt * 2000;
                     console.log(`[Gemini AI] Network glitch (${err.message.slice(0, 40)}) encountered. Retrying in ${waitTime / 1000}s (attempt ${attempt + 1}/${maxAttempts})...`);
@@ -1412,7 +1425,7 @@ Ensure EVERY single row has its exact printed SL No, quantity, Rate (Excl. GST),
                 continue;
             }
 
-            if (!is429 && !is503 && !isNetworkError) {
+            if (!is429 && !is503 && !isNetworkError && !isTimeoutError) {
                 break;
             }
         }
@@ -1458,6 +1471,18 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
             });
         }
 
+        if (uploadedFiles.length > 25) {
+            uploadedFiles.forEach(f => {
+                try {
+                    if (f.path && fs.existsSync(f.path)) fs.unlink(f.path, () => { });
+                } catch (e) { }
+            });
+            return res.status(400).json({
+                success: false,
+                error: 'Maximum 25 invoices allowed per upload batch. Please split larger batches.'
+            });
+        }
+
         const apiKey = process.env.GEMINI_API_KEY;
         if (!apiKey || apiKey === 'your_gemini_api_key_here' || apiKey.trim() === '') {
             uploadedFiles.forEach(f => { if (fs.existsSync(f.path)) fs.unlink(f.path, () => { }); });
@@ -1469,49 +1494,68 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
 
         const genAI = new GoogleGenerativeAI(apiKey);
 
-        // Sequential batch execution for uploaded files with 1500ms delay to prevent 503 overload
-        const processedInvoices = [];
-        for (let i = 0; i < uploadedFiles.length; i++) {
-            const file = uploadedFiles[i];
-            let targetPath = file.path;
-            let orientedPath = null;
-            try {
-                // Robust Sharp pre-processing: Auto-orient based on EXIF or normalize image
+        // TASK 2: Controlled concurrency (3 files at a time) to balance throughput and rate limits
+        const CONCURRENCY = 3;
+        const results = [];
+        const processedInvoices = results; // Alias for backward compatibility
+
+        for (let i = 0; i < uploadedFiles.length; i += CONCURRENCY) {
+            const chunk = uploadedFiles.slice(i, i + CONCURRENCY);
+            const chunkResults = await Promise.all(chunk.map(async (file, chunkIdx) => {
+                const fileIndex = i + chunkIdx;
                 const originalPath = file.path;
-                if (!file.mimetype || !file.mimetype.includes('pdf')) {
-                    try {
-                        const metadata = await sharp(originalPath).metadata();
+                const orientedPath = `${originalPath}_oriented.jpg`;
+                let targetPath = originalPath;
 
-                        // If orientation data exists, auto-rotate. 
-                        // If not, we will apply a slight normalization to help the AI.
-                        let imageProcessor = sharp(originalPath);
+                try {
+                    // TASK 1: Read uploaded image into buffer for Sharp to prevent Windows file lock error
+                    if (!file.mimetype || !file.mimetype.includes('pdf')) {
+                        try {
+                            const fileBuffer = fs.readFileSync(originalPath);
+                            const metadata = await sharp(fileBuffer).metadata();
 
-                        if (metadata.orientation) {
-                            imageProcessor = imageProcessor.rotate(); // Auto-rotate based on EXIF
-                        } else {
-                            // For now, we ensure the image is normalized.
-                            imageProcessor = imageProcessor.normalize();
+                            let imageProcessor = sharp(fileBuffer);
+                            if (metadata.orientation) {
+                                imageProcessor = imageProcessor.rotate(); // Auto-rotate based on EXIF
+                            } else {
+                                imageProcessor = imageProcessor.normalize();
+                            }
+
+                            const processedBuffer = await imageProcessor
+                                .resize({ width: 1600, withoutEnlargement: true })
+                                .jpeg({ quality: 80 })
+                                .toBuffer();
+                            fs.writeFileSync(orientedPath, processedBuffer);
+                            targetPath = orientedPath;
+                        } catch (sharpErr) {
+                            console.warn(`[Sharp Pre-Processing] Failed to pre-process image ${file.originalname}:`, sharpErr.message);
+                            targetPath = originalPath;
                         }
-
-                        const processedBuffer = await imageProcessor.toBuffer();
-                        orientedPath = `${originalPath}_oriented.jpg`;
-                        fs.writeFileSync(orientedPath, processedBuffer);
-                        targetPath = orientedPath;
-                    } catch (sharpErr) {
-                        console.warn(`[Sharp Pre-Processing] Failed to pre-process image ${file.originalname}:`, sharpErr.message);
                     }
-                }
 
-                const extractedRaw = await processFileWithGemini(genAI, targetPath, file.mimetype, res);
-                if (res.headersSent) return;
-                const audited = auditInvoiceData(extractedRaw);
-                const savedLedger = await getMappedVendorLedger(orgId, audited.vendor_name);
-                const finalLedgerName = savedLedger || (audited.vendor_name ? `${audited.vendor_name} Ledger` : 'Sundry Creditors');
-                const xml = generateTallyXml(audited);
-                const finalFilename = path.basename(targetPath);
+                    const extractedRaw = await processFileWithGemini(genAI, targetPath, file.mimetype, res);
+                    if (res.headersSent) {
+                        try {
+                            if (originalPath && fs.existsSync(originalPath)) {
+                                fs.unlink(originalPath, () => { });
+                            }
+                        } catch (cleanupErr) {
+                            console.warn(`[Cleanup] Error unlinking originalPath ${originalPath}:`, cleanupErr.message);
+                        }
+                        return null;
+                    }
+                    const audited = auditInvoiceData(extractedRaw);
+                    const savedLedger = await getMappedVendorLedger(orgId, audited.vendor_name);
+                    const finalLedgerName = savedLedger || (audited.vendor_name ? `${audited.vendor_name} Ledger` : 'Sundry Creditors');
+                    const xml = generateTallyXml(audited);
+                    const finalFilename = file.filename || path.basename(originalPath);
+                    const isMathBalanced = audited.verification_state === 'verified';
+                    const mathStatus = isMathBalanced ? 'balanced' : 'mismatch';
+                    const approvalStatus = 'pending_review';
+                    const initialVerificationState = isMathBalanced ? 'pending_review' : audited.verification_state;
 
-                processedInvoices.push({
-                        id: `inv_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 7)}`,
+                    return {
+                        id: `inv_${Date.now()}_${fileIndex}_${Math.random().toString(36).substring(2, 7)}`,
                         orgId: orgId || null,
                         userId: userId || null,
                         fileName: file.originalname,
@@ -1597,24 +1641,30 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
                         roundoffAmount: audited.round_off,
                         roundOff: audited.round_off ? Number(audited.round_off).toFixed(2) : '0.00',
                         totalAmount: audited.grand_total,
-                        verificationState: audited.verification_state,
+                        mathStatus,
                         mathDifference: audited.math_difference,
+                        math_difference: audited.math_difference,
+                        isVerified: false,
+                        approvalStatus,
+                        verificationState: initialVerificationState,
+                        verification_state: initialVerificationState,
                         tallyXml: xml,
                         uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                    });
+                    };
                 } catch (fileErr) {
-                    if (fs.existsSync(file.path)) {
-                        fs.unlink(file.path, () => { });
-                    }
-                    if (orientedPath && fs.existsSync(orientedPath)) {
-                        fs.unlink(orientedPath, () => { });
-                    }
                     console.error(`Error processing file ${file.originalname}:`, fileErr);
                     if (fileErr.status === 503 || (fileErr.message && (fileErr.message.includes('503') || fileErr.message.includes('temporarily unavailable')))) {
                         throw fileErr;
                     }
-                    processedInvoices.push({
-                        id: `inv_${Date.now()}_${i}_err`,
+                    try {
+                        if (originalPath && fs.existsSync(originalPath)) {
+                            fs.unlink(originalPath, () => { });
+                        }
+                    } catch (cleanupErr) {
+                        console.warn(`[Cleanup] Error unlinking originalPath ${originalPath}:`, cleanupErr.message);
+                    }
+                    return {
+                        id: `inv_${Date.now()}_${fileIndex}_err`,
                         orgId: orgId || null,
                         userId: userId || null,
                         fileName: file.originalname,
@@ -1633,24 +1683,43 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
                         roundoffAmount: 0,
                         roundOff: '0.00',
                         totalAmount: 0,
+                        mathStatus: 'mismatch',
+                        isVerified: false,
+                        approvalStatus: 'pending_review',
                         verificationState: 'needs_review',
+                        verification_state: 'needs_review',
                         mathDifference: 0,
                         tallyXml: '',
                         errorText: fileErr.message
-                    });
+                    };
+                } finally {
+                    // Keep originalPath in uploads/ for Audit Review preview; only delete temporary orientedPath
+                    try {
+                        if (orientedPath && fs.existsSync(orientedPath)) {
+                            fs.unlink(orientedPath, () => { });
+                        }
+                    } catch (cleanupErr) {
+                        console.warn(`[Cleanup] Error unlinking orientedPath ${orientedPath}:`, cleanupErr.message);
+                    }
                 }
+            }));
 
-                // Sequential processing 1500ms delay between consecutive files to prevent Gemini 503 errors
-                if (i < uploadedFiles.length - 1) {
-                    await new Promise(resolve => setTimeout(resolve, 1500));
-                }
+            for (const item of chunkResults) {
+                if (item) processedInvoices.push(item);
             }
+
+            if (res.headersSent) break;
+
+            if (i + CONCURRENCY < uploadedFiles.length) {
+                await new Promise(r => setTimeout(r, 500));
+            }
+        }
 
         if (res.headersSent) return;
 
         try {
             const stmt = db.prepare('INSERT OR REPLACE INTO invoices (id, orgId, userId, fileName, vendorName, invoiceNumber, totalAmount, verificationState, fullData) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
-            processedInvoices.forEach(inv => {
+            results.forEach(inv => {
                 if (inv && inv.id && !inv.id.endsWith('_err')) {
                     stmt.run(inv.id, orgId, userId, inv.file_name || inv.fileName, inv.vendorName, inv.invoiceNumber, inv.totalAmount, inv.verificationState || inv.verification_state, JSON.stringify(inv));
                     if (inv.vendorName) {
@@ -1666,17 +1735,21 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
 
         return res.status(200).json({
             success: true,
-            message: `${processedInvoices.length} invoice(s) processed successfully`,
+            message: `${results.length} invoice(s) processed successfully`,
             userId: userId || null,
             orgId: orgId || null,
-            data: processedInvoices
+            data: results
         });
 
     } catch (err) {
         uploadedFiles.forEach(f => {
-            if (fs.existsSync(f.path)) fs.unlink(f.path, () => { });
+            try {
+                if (f.path && fs.existsSync(f.path)) fs.unlink(f.path, () => { });
+            } catch (e) { }
             const orientedTemp = `${f.path}_oriented.jpg`;
-            if (fs.existsSync(orientedTemp)) fs.unlink(orientedTemp, () => { });
+            try {
+                if (fs.existsSync(orientedTemp)) fs.unlink(orientedTemp, () => { });
+            } catch (e) { }
         });
         console.error('Extraction Error:', err.message);
         if (res.headersSent) return;
@@ -1695,7 +1768,8 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
 app.get('/api/invoices', ClerkExpressRequireAuth({}), (req, res) => {
     try {
         const orgId = req.auth ? (req.auth.orgId || 'default_org') : 'default_org';
-        db.all('SELECT * FROM invoices WHERE orgId = ? ORDER BY createdAt DESC', [orgId], (err, rows) => {
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+        db.all('SELECT * FROM invoices WHERE orgId = ? ORDER BY rowid DESC LIMIT ?', [orgId, limit], (err, rows) => {
             if (err) {
                 console.error('Database Error:', err.message);
                 return res.status(500).json({ success: false, error: 'Failed to fetch invoices.' });
@@ -1709,7 +1783,15 @@ app.get('/api/invoices', ClerkExpressRequireAuth({}), (req, res) => {
                     parsed.date = rawDate;
                     parsed.rawDate = rawDate;
                     parsed.invoiceDate = rawDate;
-                    const state = parsed.verification_state || parsed.verificationState || row.verificationState || 'needs_review';
+                    const rawState = parsed.approvalStatus || parsed.verification_state || parsed.verificationState || row.verificationState || 'pending_review';
+                    const isVerified = parsed.isVerified === true || rawState === 'verified';
+                    const approvalStatus = isVerified ? 'verified' : 'pending_review';
+                    const state = isVerified ? 'verified' : (rawState === 'valid' ? 'pending_review' : rawState);
+                    const mathDiff = Number(parsed.mathDifference ?? parsed.math_difference ?? 0);
+                    const mathStatus = parsed.mathStatus || (rawState === 'math_error' || rawState === 'truncation_error' || Math.abs(mathDiff) > 0.10 ? 'mismatch' : 'balanced');
+                    parsed.isVerified = isVerified;
+                    parsed.approvalStatus = approvalStatus;
+                    parsed.mathStatus = mathStatus;
                     parsed.verification_state = state;
                     parsed.verificationState = state;
                     if (!parsed.file_name && row.fileName) {
@@ -1822,6 +1904,23 @@ app.put('/api/invoices/:id', ClerkExpressRequireAuth({}), (req, res) => {
             const freshXml = generateTallyXml(xmlInput);
             merged.tallyXml = freshXml;
 
+            // Keep approval status and math status cleanly separated
+            const isVerified = Boolean(
+                merged.isVerified === true ||
+                merged.approvalStatus === 'verified' ||
+                merged.verificationState === 'verified' ||
+                merged.verification_state === 'verified'
+            );
+            merged.isVerified = isVerified;
+            merged.approvalStatus = isVerified ? 'verified' : (merged.approvalStatus || 'pending_review');
+            if (isVerified) {
+                merged.verificationState = 'verified';
+                merged.verification_state = 'verified';
+            } else if (merged.verificationState === 'valid' || !merged.verificationState) {
+                merged.verificationState = 'pending_review';
+                merged.verification_state = 'pending_review';
+            }
+
             // Persist back to DB
             const fullDataStr = JSON.stringify(merged);
             db.run(
@@ -1830,7 +1929,7 @@ app.put('/api/invoices/:id', ClerkExpressRequireAuth({}), (req, res) => {
                     merged.vendorName || '',
                     merged.invoiceNumber || '',
                     parseFloat(merged.totalAmount || 0),
-                    merged.verificationState || 'needs_review',
+                    merged.verificationState || merged.approvalStatus || 'pending_review',
                     fullDataStr,
                     id,
                     orgId

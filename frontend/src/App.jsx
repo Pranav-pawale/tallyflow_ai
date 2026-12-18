@@ -350,6 +350,11 @@ function App() {
                         const isoDate = parseIndianDateToISO(rawDate);
                         const fileName = inv.file_name || inv.fileName || '';
                         const fileUrl = inv.file_url || inv.fileUrl || (fileName ? `/uploads/${fileName}` : '');
+                        const isVerified = inv.isVerified === true || inv.approvalStatus === 'verified' || inv.verificationState === 'verified' || inv.verification_state === 'verified';
+                        const approvalStatus = isVerified ? 'verified' : 'pending_review';
+                        const mathDiff = Number(inv.mathDifference ?? inv.math_difference ?? 0);
+                        const mathStatus = inv.mathStatus || (Math.abs(mathDiff) > 0.10 || inv.verificationState === 'math_error' || inv.verification_state === 'math_error' || inv.verification_state === 'truncation_error' ? 'mismatch' : 'balanced');
+                        const verificationState = isVerified ? 'verified' : (inv.verificationState === 'valid' || !inv.verificationState ? 'pending_review' : inv.verificationState);
                         return {
                             ...inv,
                             fileName: inv.fileName || fileName,
@@ -358,7 +363,12 @@ function App() {
                             file_url: fileUrl,
                             invoice_date: isoDate,
                             date: isoDate,
-                            invoiceDate: isoDate
+                            invoiceDate: isoDate,
+                            isVerified,
+                            approvalStatus,
+                            mathStatus,
+                            verificationState,
+                            verification_state: verificationState
                         };
                     });
                     setInvoices(normalized);
@@ -542,9 +552,19 @@ function App() {
             updated.totalAmount = calculatedTotal;
             updated.grand_total = calculatedTotal;
             updated.finalPayableTotal = calculatedTotal;
+            updated.mathStatus = matched ? 'balanced' : 'mismatch';
             updated.mathDifference = matched ? 0 : Math.abs(Number((calculatedTotal - (targetPrinted || calculatedTotal)).toFixed(2)));
-            updated.verificationState = matched ? 'valid' : 'needs_review';
-            updated.verification_state = matched ? 'verified' : 'math_error';
+            updated.math_difference = updated.mathDifference;
+            if (!matched) {
+                updated.isVerified = false;
+                updated.approvalStatus = 'pending_review';
+                updated.verificationState = 'math_error';
+                updated.verification_state = 'math_error';
+            } else if (!updated.isVerified && updated.approvalStatus !== 'verified' && updated.verificationState !== 'verified') {
+                updated.approvalStatus = 'pending_review';
+                updated.verificationState = 'pending_review';
+                updated.verification_state = 'pending_review';
+            }
         }
 
         if (field === 'taxableAmount' || field === 'total_taxable') {
@@ -566,9 +586,19 @@ function App() {
             updated.totalAmount = calculatedTotal;
             updated.grand_total = calculatedTotal;
             updated.finalPayableTotal = calculatedTotal;
+            updated.mathStatus = matched ? 'balanced' : 'mismatch';
             updated.mathDifference = matched ? 0 : Math.abs(Number((calculatedTotal - (targetPrinted || calculatedTotal)).toFixed(2)));
-            updated.verificationState = matched ? 'valid' : 'needs_review';
-            updated.verification_state = matched ? 'verified' : 'math_error';
+            updated.math_difference = updated.mathDifference;
+            if (!matched) {
+                updated.isVerified = false;
+                updated.approvalStatus = 'pending_review';
+                updated.verificationState = 'math_error';
+                updated.verification_state = 'math_error';
+            } else if (!updated.isVerified && updated.approvalStatus !== 'verified' && updated.verificationState !== 'verified') {
+                updated.approvalStatus = 'pending_review';
+                updated.verificationState = 'pending_review';
+                updated.verification_state = 'pending_review';
+            }
         }
 
         if (field === 'totalAmount' || field === 'finalPayableTotal' || field === 'grand_total') {
@@ -581,9 +611,19 @@ function App() {
                 ? Math.abs(numVal - targetPrinted) <= 0.10
                 : true;
 
+            updated.mathStatus = matched ? 'balanced' : 'mismatch';
             updated.mathDifference = matched ? 0 : Math.abs(Number((numVal - (targetPrinted || numVal)).toFixed(2)));
-            updated.verificationState = matched ? 'valid' : 'needs_review';
-            updated.verification_state = matched ? 'verified' : 'math_error';
+            updated.math_difference = updated.mathDifference;
+            if (!matched) {
+                updated.isVerified = false;
+                updated.approvalStatus = 'pending_review';
+                updated.verificationState = 'math_error';
+                updated.verification_state = 'math_error';
+            } else if (!updated.isVerified && updated.approvalStatus !== 'verified' && updated.verificationState !== 'verified') {
+                updated.approvalStatus = 'pending_review';
+                updated.verificationState = 'pending_review';
+                updated.verification_state = 'pending_review';
+            }
         }
 
         setActiveReviewInvoice(updated);
@@ -614,6 +654,12 @@ function App() {
             ? Math.abs(newNetTotal - targetPrinted) <= 0.10
             : true;
 
+        const alreadyVerified = activeReviewInvoice.isVerified === true ||
+            activeReviewInvoice.approvalStatus === 'verified' ||
+            activeReviewInvoice.verificationState === 'verified' ||
+            activeReviewInvoice.verification_state === 'verified';
+        const nextVerification = !matched ? 'math_error' : (alreadyVerified ? 'verified' : 'pending_review');
+
         const updated = {
             ...activeReviewInvoice,
             taxBreakdown: {
@@ -629,16 +675,20 @@ function App() {
             totalAmount: newNetTotal,
             grand_total: newNetTotal,
             finalPayableTotal: newNetTotal,
+            mathStatus: matched ? 'balanced' : 'mismatch',
             mathDifference: matched ? 0 : Math.abs(Number((newNetTotal - (targetPrinted || newNetTotal)).toFixed(2))),
-            verificationState: matched ? 'valid' : 'needs_review',
-            verification_state: matched ? 'verified' : 'needs_review'
+            math_difference: matched ? 0 : Math.abs(Number((newNetTotal - (targetPrinted || newNetTotal)).toFixed(2))),
+            isVerified: matched ? alreadyVerified : false,
+            approvalStatus: matched ? (alreadyVerified ? 'verified' : 'pending_review') : 'pending_review',
+            verificationState: nextVerification,
+            verification_state: nextVerification
         };
 
         setActiveReviewInvoice(updated);
         setInvoices(prev => prev.map(inv => inv.id === updated.id ? updated : inv));
     };
 
-    // Dynamic math reconciliation and verification state update on manual edits
+    // Dynamic math reconciliation ONLY — never auto-verify on mount or when math balances
     useEffect(() => {
         if (!activeReviewInvoice) return;
 
@@ -648,11 +698,8 @@ function App() {
         const igst = Number(activeReviewInvoice.taxBreakdown?.igst ?? activeReviewInvoice.total_igst ?? 0);
         const roundoffAmount = Number(activeReviewInvoice.roundoffAmount ?? activeReviewInvoice.round_off ?? 0);
 
-        // 2. Automatically calculate the new sum:
         const calculatedTotal = Number((taxableAmount + cgst + sgst + igst + roundoffAmount).toFixed(2));
 
-        // 4. Compare this calculatedTotal against original printed_grand_total extracted from document.
-        // Account for Javascript floating-point math: Math.abs(calculatedTotal - printed_grand_total) <= 0.10
         const rawPrinted = activeReviewInvoice.printed_grand_total ?? activeReviewInvoice.printedGrandTotal;
         const printed_grand_total = (rawPrinted !== null && rawPrinted !== undefined && rawPrinted !== '')
             ? safeNum(rawPrinted)
@@ -662,21 +709,18 @@ function App() {
         const diff = Math.abs(calculatedTotal - target);
         const isBalanced = diff <= 0.10;
 
-        const targetVerification = isBalanced ? 'valid' : 'needs_review';
-        const targetVerificationCode = isBalanced ? 'verified' : (activeReviewInvoice.verification_state === 'extracting' ? 'extracting' : 'math_error');
+        const targetMathStatus = isBalanced ? 'balanced' : 'mismatch';
         const targetMathDiff = isBalanced ? 0 : Number(diff.toFixed(2));
 
         const currentTotal = safeNum(activeReviewInvoice.totalAmount);
-        const currentVerification = activeReviewInvoice.verificationState;
+        const currentMathStatus = activeReviewInvoice.mathStatus;
         const currentMathDiff = activeReviewInvoice.mathDifference;
 
         const needsUpdate =
             Math.abs(currentTotal - calculatedTotal) > 0.001 ||
-            (isBalanced && (currentVerification !== 'valid' && currentVerification !== 'verified')) ||
-            (isBalanced && currentMathDiff !== 0) ||
-            (!isBalanced && (currentVerification === 'valid' || currentVerification === 'verified'));
-            (isBalanced && currentMathDiff !== 0) ||
-            (!isBalanced && currentVerification === 'valid');
+            currentMathStatus !== targetMathStatus ||
+            currentMathDiff !== targetMathDiff ||
+            (!isBalanced && (activeReviewInvoice.isVerified || activeReviewInvoice.approvalStatus === 'verified' || activeReviewInvoice.verificationState === 'verified'));
 
         if (needsUpdate) {
             const updated = {
@@ -684,11 +728,18 @@ function App() {
                 totalAmount: calculatedTotal,
                 grand_total: calculatedTotal,
                 finalPayableTotal: calculatedTotal,
+                mathStatus: targetMathStatus,
                 mathDifference: targetMathDiff,
-                math_difference: targetMathDiff,
-                verificationState: targetVerification,
-                verification_state: targetVerificationCode
+                math_difference: targetMathDiff
             };
+            if (!isBalanced) {
+                updated.isVerified = false;
+                updated.approvalStatus = 'pending_review';
+                if (updated.verification_state !== 'extracting' && updated.verification_state !== 'truncation_error') {
+                    updated.verificationState = 'math_error';
+                    updated.verification_state = 'math_error';
+                }
+            }
 
             setActiveReviewInvoice(updated);
             setInvoices(prev => prev.map(inv => inv.id === updated.id ? updated : inv));
@@ -945,10 +996,18 @@ function App() {
 
 
     // Computed Dynamic UI Metrics (100% derived from React State)
+    const isInvoiceVerified = (inv) => Boolean(
+        inv?.isVerified === true ||
+        inv?.approvalStatus === 'verified' ||
+        inv?.verificationState === 'verified' ||
+        inv?.verification_state === 'verified'
+    );
+    const isInvoiceExtracting = (inv) => inv?.verificationState === 'extracting' || inv?.verification_state === 'extracting';
+
     const totalInvoicesCount = invoices.length;
-    const verifiedCount = useMemo(() => invoices.filter(i => i.verificationState === 'verified').length, [invoices]);
-    const needsReviewCount = useMemo(() => invoices.filter(i => i.verificationState === 'needs_review' || i.verificationState === 'math_error').length, [invoices]);
-    const extractingCount = useMemo(() => invoices.filter(i => i.verificationState === 'extracting').length, [invoices]);
+    const verifiedCount = useMemo(() => invoices.filter(isInvoiceVerified).length, [invoices]);
+    const needsReviewCount = useMemo(() => invoices.filter(i => !isInvoiceVerified(i) && !isInvoiceExtracting(i)).length, [invoices]);
+    const extractingCount = useMemo(() => invoices.filter(isInvoiceExtracting).length, [invoices]);
 
     // HSN Validation Rate: checks item.hsn_code || item.hsn || item.hsnCode across all line_items in the invoices
     const hsnValidationRate = useMemo(() => {
@@ -990,10 +1049,10 @@ function App() {
     const filteredInvoices = useMemo(() => {
         return invoices.filter(inv => {
             // Filter tab check
-            if (activeFilter === 'needs_review' && !(inv.verificationState === 'needs_review' || inv.verificationState === 'math_error')) {
+            if (activeFilter === 'needs_review' && (isInvoiceVerified(inv) || isInvoiceExtracting(inv))) {
                 return false;
             }
-            if (activeFilter === 'verified' && inv.verificationState !== 'verified') {
+            if (activeFilter === 'verified' && !isInvoiceVerified(inv)) {
                 return false;
             }
             // Search query check
@@ -1021,8 +1080,8 @@ function App() {
     const selectedTotalTaxSum = useMemo(() => selectedCgstSum + selectedSgstSum + selectedIgstSum, [selectedInvoices]);
     const selectedNetTotalSum = useMemo(() => selectedInvoices.reduce((sum, i) => sum + (i.totalAmount || 0), 0), [selectedInvoices]);
 
-    const selectedVerifiedCount = useMemo(() => selectedInvoices.filter(i => i.verificationState === 'verified').length, [selectedInvoices]);
-    const selectedReviewCount = useMemo(() => selectedInvoices.filter(i => i.verificationState === 'needs_review' || i.verificationState === 'math_error').length, [selectedInvoices]);
+    const selectedVerifiedCount = useMemo(() => selectedInvoices.filter(isInvoiceVerified).length, [selectedInvoices]);
+    const selectedReviewCount = useMemo(() => selectedInvoices.filter(i => !isInvoiceVerified(i) && !isInvoiceExtracting(i)).length, [selectedInvoices]);
 
     const unmappedVendors = useMemo(() => {
         const uniqueUnmapped = new Set();
@@ -1153,15 +1212,14 @@ function App() {
     ) : null;
 
     const isMathValid = activeReviewInvoice ? (
-        activeReviewInvoice.verificationState === 'valid' ||
-        activeReviewInvoice.verificationState === 'verified' ||
-        activeReviewInvoice.mathDifference === 0 ||
-        (targetPrintedGrandTotal !== null && targetPrintedGrandTotal > 0
+        targetPrintedGrandTotal !== null && targetPrintedGrandTotal > 0
             ? Math.abs(computedNetTotal - targetPrintedGrandTotal) <= 0.10
-            : Math.abs(computedNetTotal - safeNum(activeReviewInvoice.totalAmount)) <= 0.10)
+            : Math.abs(computedNetTotal - safeNum(activeReviewInvoice.totalAmount)) <= 0.10
     ) : true;
 
     const hasMathMismatch = activeReviewInvoice ? !isMathValid : false;
+
+    const isActiveInvoiceVerified = activeReviewInvoice ? isInvoiceVerified(activeReviewInvoice) : false;
 
     // Save Changes — persist edits to DB and regenerate Tally XML server-side
     const handleSaveChanges = async () => {
@@ -1205,9 +1263,73 @@ function App() {
         }
     };
 
-    // Approve & Next Invoice — save changes/verification to DB, sync XML, and advance queue
+    // Explicit Verify & Approve handler — ONLY marks invoice as 'verified' when user clicks button
+    const handleVerifyInvoice = async () => {
+        if (!activeReviewInvoice || hasMathMismatch || isSaving) return;
+        setIsSaving(true);
+        try {
+            const token = await getToken();
+            const dateVal = activeReviewInvoice.invoiceDate || activeReviewInvoice.invoice_date || activeReviewInvoice.date || '';
+            const payload = {
+                ...activeReviewInvoice,
+                invoiceDate: dateVal,
+                invoice_date: dateVal,
+                date: dateVal,
+                mathStatus: 'balanced',
+                mathDifference: 0,
+                math_difference: 0,
+                isVerified: true,
+                approvalStatus: 'verified',
+                verificationState: 'verified',
+                verification_state: 'verified'
+            };
+
+            if (payload.tallyXml && dateVal) {
+                const formatted = formatTallyDate(dateVal);
+                payload.tallyXml = payload.tallyXml
+                    .replace(/<DATE>[\s\S]*?<\/DATE>/gi, `<DATE>${formatted}</DATE>`)
+                    .replace(/<EFFECTIVEDATE>[\s\S]*?<\/EFFECTIVEDATE>/gi, `<EFFECTIVEDATE>${formatted}</EFFECTIVEDATE>`)
+                    .replace(/<REFERENCEDATE>[\s\S]*?<\/REFERENCEDATE>/gi, `<REFERENCEDATE>${formatted}</REFERENCEDATE>`);
+            }
+
+            const headers = { 'Content-Type': 'application/json' };
+            if (token) headers['Authorization'] = `Bearer ${token}`;
+
+            const response = await fetch(`http://localhost:5000/api/invoices/${payload.id}`, {
+                method: 'PUT',
+                headers,
+                body: JSON.stringify(payload)
+            });
+            const result = await response.json();
+            if (result.success) {
+                const updatedData = {
+                    ...(result.data || payload),
+                    mathStatus: 'balanced',
+                    mathDifference: 0,
+                    math_difference: 0,
+                    isVerified: true,
+                    approvalStatus: 'verified',
+                    verificationState: 'verified',
+                    verification_state: 'verified',
+                    invoiceDate: parseIndianDateToISO(result.data?.invoiceDate || result.data?.invoice_date || result.data?.date || payload.invoiceDate || '')
+                };
+                setActiveReviewInvoice(updatedData);
+                handleUpdateInvoice(updatedData);
+                setToast({ message: 'Invoice verified & Tally-ready!', type: 'success' });
+            } else {
+                setToast({ message: result.error || 'Failed to verify invoice.', type: 'error' });
+            }
+        } catch (err) {
+            console.error('Verify invoice error:', err);
+            setToast({ message: 'Network error — could not verify invoice.', type: 'error' });
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
+    // Approve & Next Invoice — explicitly verify, persist to DB, sync XML, and advance queue
     const handleApproveAndNext = async () => {
-        if (!activeReviewInvoice) return;
+        if (!activeReviewInvoice || hasMathMismatch) return;
 
         const currentInvoiceId = activeReviewInvoice.id;
         const dateVal = activeReviewInvoice.invoiceDate || activeReviewInvoice.invoice_date || activeReviewInvoice.date || '';
@@ -1216,6 +1338,11 @@ function App() {
             invoiceDate: dateVal,
             invoice_date: dateVal,
             date: dateVal,
+            mathStatus: 'balanced',
+            mathDifference: 0,
+            math_difference: 0,
+            isVerified: true,
+            approvalStatus: 'verified',
             verificationState: 'verified',
             verification_state: 'verified'
         };
@@ -1243,27 +1370,28 @@ function App() {
             if (result.success) {
                 const updatedData = {
                     ...(result.data || payload),
+                    mathStatus: 'balanced',
+                    mathDifference: 0,
+                    math_difference: 0,
+                    isVerified: true,
+                    approvalStatus: 'verified',
                     verificationState: 'verified',
                     verification_state: 'verified',
                     invoiceDate: parseIndianDateToISO(result.data?.invoiceDate || result.data?.invoice_date || result.data?.date || payload.invoiceDate || '')
                 };
                 handleUpdateInvoice(updatedData);
 
-                // Filter the global invoices array for items where verificationState === 'needs_review'
-                const needsReviewQueue = invoices.filter(i => i.verificationState === 'needs_review' || i.verification_state === 'needs_review');
+                // Filter the global invoices array for remaining unverified items
+                const needsReviewQueue = invoices.filter(i => i.id !== currentInvoiceId && !isInvoiceVerified(i) && !isInvoiceExtracting(i));
 
                 // Find the index of the current invoice
                 const currentIndex = needsReviewQueue.findIndex(i => i.id === currentInvoiceId);
 
-                // If there is a next invoice in the needs_review queue, navigate directly to /audit/${nextInvoiceId}
                 let nextInvoice = null;
                 if (currentIndex !== -1 && currentIndex + 1 < needsReviewQueue.length) {
                     nextInvoice = needsReviewQueue[currentIndex + 1];
-                } else {
-                    const remainingQueue = needsReviewQueue.filter(i => i.id !== currentInvoiceId);
-                    if (remainingQueue.length > 0) {
-                        nextInvoice = remainingQueue[0];
-                    }
+                } else if (needsReviewQueue.length > 0) {
+                    nextInvoice = needsReviewQueue[0];
                 }
 
                 if (nextInvoice) {
@@ -1544,24 +1672,21 @@ function App() {
                                     </div>
 
                                     <div className="flex items-center gap-2">
-                                        {activeReviewInvoice.verification_state === 'verified' && (
+                                        {isActiveInvoiceVerified ? (
                                             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Verified & Tally-Ready
+                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Verified &amp; Tally-Ready
                                             </span>
-                                        )}
-                                        {activeReviewInvoice.verification_state === 'math_error' && (
-                                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-semibold">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span> Math Error
-                                            </span>
-                                        )}
-                                        {activeReviewInvoice.verification_state === 'truncation_error' && (
+                                        ) : activeReviewInvoice.verification_state === 'truncation_error' ? (
                                             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-semibold">
                                                 <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Needs Review (Truncated)
                                             </span>
-                                        )}
-                                        {(!activeReviewInvoice.verification_state || (activeReviewInvoice.verification_state !== 'verified' && activeReviewInvoice.verification_state !== 'math_error' && activeReviewInvoice.verification_state !== 'truncation_error')) && (
-                                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-semibold">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Requires Audit Review
+                                        ) : (hasMathMismatch || activeReviewInvoice.mathStatus === 'mismatch' || activeReviewInvoice.verification_state === 'math_error') ? (
+                                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-semibold">
+                                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span> Math Error
+                                            </span>
+                                        ) : (
+                                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-semibold">
+                                                <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span> Math Balanced — Pending Verification
                                             </span>
                                         )}
                                         <button
@@ -1606,6 +1731,7 @@ function App() {
                                                     <img
                                                         src={getInvoiceImageUrl(activeReviewInvoice)}
                                                         alt={activeReviewInvoice.fileName || activeReviewInvoice.file_name || "Original Invoice"}
+                                                        loading="lazy"
                                                         draggable={false}
                                                         className={`max-w-full max-h-full object-contain ${isDragging ? '' : 'transition-transform duration-100 ease-out'} select-none`}
                                                         style={{ 
@@ -2046,15 +2172,32 @@ function App() {
                                             safeNum={safeNum}
                                             activeHoverSection={activeHoverSection}
                                             setActiveHoverSection={setActiveHoverSection}
-                                            onVerificationChange={({ verificationState, mathDifference }) => {
-                                                setActiveReviewInvoice(prev => prev ? ({
-                                                    ...prev,
-                                                    verificationState,
-                                                    verification_state: verificationState === 'valid' ? 'verified' : 'needs_review',
-                                                    mathDifference,
-                                                    math_difference: mathDifference
-                                                }) : prev);
+                                            onVerificationChange={({ mathStatus, mathDifference }) => {
+                                                setActiveReviewInvoice(prev => {
+                                                    if (!prev) return prev;
+                                                    if (prev.mathStatus === mathStatus && prev.mathDifference === mathDifference) return prev;
+                                                    const next = {
+                                                        ...prev,
+                                                        mathStatus,
+                                                        mathDifference,
+                                                        math_difference: mathDifference
+                                                    };
+                                                    if (mathStatus === 'mismatch') {
+                                                        next.isVerified = false;
+                                                        next.approvalStatus = 'pending_review';
+                                                        if (prev.verification_state !== 'truncation_error' && prev.verification_state !== 'extracting') {
+                                                            next.verificationState = 'math_error';
+                                                            next.verification_state = 'math_error';
+                                                        }
+                                                    } else if (!isInvoiceVerified(prev)) {
+                                                        next.approvalStatus = 'pending_review';
+                                                        next.verificationState = 'pending_review';
+                                                        next.verification_state = 'pending_review';
+                                                    }
+                                                    return next;
+                                                });
                                             }}
+                                            onVerifyApprove={handleVerifyInvoice}
                                             onApproveAndNext={handleApproveAndNext}
                                         />
 
@@ -2079,8 +2222,26 @@ function App() {
                                                 </button>
                                                 <button
                                                     type="button"
+                                                    onClick={handleVerifyInvoice}
+                                                    disabled={hasMathMismatch || isSaving || isActiveInvoiceVerified}
+                                                    title={hasMathMismatch ? `Please balance taxes to match expected total (${formatINR(targetPrintedGrandTotal || computedNetTotal)}) before verifying.` : (isActiveInvoiceVerified ? 'Invoice is already verified' : 'Verify and mark invoice as Tally-ready')}
+                                                    className={`px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors ${
+                                                        hasMathMismatch
+                                                            ? 'bg-slate-300 text-slate-500 cursor-not-allowed opacity-60'
+                                                            : isActiveInvoiceVerified
+                                                                ? 'bg-emerald-600 text-white cursor-default'
+                                                                : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
+                                                    }`}
+                                                >
+                                                    <span className="material-symbols-outlined text-[16px]">
+                                                        {isActiveInvoiceVerified ? 'verified' : 'check_circle'}
+                                                    </span>
+                                                    <span>{isActiveInvoiceVerified ? 'Verified & Tally-Ready' : 'Verify & Approve'}</span>
+                                                </button>
+                                                <button
+                                                    type="button"
                                                     onClick={handleApproveAndNext}
-                                                    disabled={hasMathMismatch}
+                                                    disabled={hasMathMismatch || isSaving}
                                                     title={hasMathMismatch ? `Please balance taxes to match expected total (${formatINR(targetPrintedGrandTotal || computedNetTotal)}) before approving.` : 'Approve and advance to next invoice'}
                                                     className={`px-5 py-2 rounded-lg text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors ${
                                                         hasMathMismatch
@@ -2088,8 +2249,8 @@ function App() {
                                                             : 'bg-blue-600 hover:bg-blue-700 cursor-pointer'
                                                     }`}
                                                 >
-                                                    <span className="material-symbols-outlined text-[16px]">check_circle</span>
-                                                    <span>Approve & Next Invoice</span>
+                                                    <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
+                                                    <span>Approve &amp; Next Invoice</span>
                                                 </button>
                                             </div>
                                         </div>
@@ -2346,29 +2507,25 @@ function App() {
                                                                         {inv.verificationState === 'extracting' ? 'Extracting...' : formatINR(inv.totalAmount)}
                                                                     </td>
                                                                     <td className="px-3 py-1.5 text-center">
-                                                                        {inv.verification_state === 'verified' && (
-                                                                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/70">
-                                                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Verified
-                                                                            </span>
-                                                                        )}
-                                                                        {inv.verification_state === 'math_error' && (
-                                                                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
-                                                                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span> Math Error
-                                                                            </span>
-                                                                        )}
-                                                                        {inv.verification_state === 'truncation_error' && (
-                                                                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
-                                                                                <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Needs Review (Truncated)
-                                                                            </span>
-                                                                        )}
-                                                                        {inv.verification_state === 'extracting' && (
+                                                                        {isInvoiceExtracting(inv) ? (
                                                                             <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
                                                                                 <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-ping"></span> Extracting...
                                                                             </span>
-                                                                        )}
-                                                                        {(!inv.verification_state || (inv.verification_state !== 'verified' && inv.verification_state !== 'math_error' && inv.verification_state !== 'truncation_error' && inv.verification_state !== 'extracting')) && (
+                                                                        ) : isInvoiceVerified(inv) ? (
+                                                                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/70">
+                                                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Verified
+                                                                            </span>
+                                                                        ) : inv.verification_state === 'truncation_error' ? (
                                                                             <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
-                                                                                <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Needs Review
+                                                                                <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Needs Review (Truncated)
+                                                                            </span>
+                                                                        ) : (inv.mathStatus === 'mismatch' || inv.verification_state === 'math_error' || inv.verificationState === 'math_error') ? (
+                                                                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                                                                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span> Math Error
+                                                                            </span>
+                                                                        ) : (
+                                                                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                                                                                <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span> Pending Review
                                                                             </span>
                                                                         )}
                                                                     </td>

@@ -6,6 +6,11 @@ import React, { useState, useEffect } from 'react';
 export const createApprovedPayload = (currentInvoice) => {
     return {
         ...currentInvoice,
+        mathStatus: 'balanced',
+        mathDifference: 0,
+        math_difference: 0,
+        isVerified: true,
+        approvalStatus: 'verified',
         verificationState: 'verified',
         verification_state: 'verified'
     };
@@ -15,7 +20,13 @@ export const createApprovedPayload = (currentInvoice) => {
  * Finds the next invoice needing review from the queue, or null if empty.
  */
 export const getNextReviewInvoice = (invoices = [], currentId) => {
-    const queue = invoices.filter(i => i.verificationState === 'needs_review' || i.verification_state === 'needs_review');
+    const queue = invoices.filter(i =>
+        !i.isVerified &&
+        i.approvalStatus !== 'verified' &&
+        i.verificationState !== 'verified' &&
+        i.verification_state !== 'verified' &&
+        i.verificationState !== 'extracting'
+    );
     const currentIndex = queue.findIndex(i => i.id === currentId);
     if (currentIndex !== -1 && currentIndex + 1 < queue.length) {
         return queue[currentIndex + 1];
@@ -54,19 +65,22 @@ export function TaxAllocationSection({
     activeHoverSection,
     setActiveHoverSection,
     onVerificationChange,
+    onVerifyApprove,
     onApproveAndNext
 }) {
     if (!activeReviewInvoice) return null;
 
-    // Local verificationState and mathDifference state for dynamic UI unlocking
-    const [localVerificationState, setLocalVerificationState] = useState(
-        activeReviewInvoice?.verificationState || activeReviewInvoice?.verification_state || 'needs_review'
+    // Separate mathStatus ('balanced' | 'mismatch') from explicit user verification (isVerified / approvalStatus)
+    const [localMathStatus, setLocalMathStatus] = useState(
+        activeReviewInvoice?.mathStatus ||
+        ((activeReviewInvoice?.mathDifference ?? activeReviewInvoice?.math_difference ?? 0) <= 0.10 ? 'balanced' : 'mismatch')
     );
     const [localMathDifference, setLocalMathDifference] = useState(
         activeReviewInvoice?.mathDifference ?? activeReviewInvoice?.math_difference ?? 0
     );
 
-    // 1. Add a useEffect hook that listens to changes in the editable math states
+    // Recalculate math ONLY: update mathStatus / mathDifference and enable/disable Verify & Approve.
+    // Never mark isVerified = true or approvalStatus = 'verified' automatically.
     useEffect(() => {
         if (!activeReviewInvoice) return;
 
@@ -76,19 +90,12 @@ export function TaxAllocationSection({
         const igst = Number(activeReviewInvoice.taxBreakdown?.igst ?? activeReviewInvoice.total_igst ?? 0);
         const roundoffAmount = Number(activeReviewInvoice.roundoffAmount ?? activeReviewInvoice.round_off ?? 0);
 
-        // 2. Automatically calculate the new sum
         const calculatedTotal = Number((taxableAmount + cgst + sgst + igst + roundoffAmount).toFixed(2));
 
-        // 3. Update the totalAmount (or finalPayableTotal) state to match this calculatedTotal
         if (onTotalAmountChange && Math.abs(safeNum(activeReviewInvoice.totalAmount) - calculatedTotal) > 0.001) {
             onTotalAmountChange(calculatedTotal);
         }
-        activeReviewInvoice.totalAmount = calculatedTotal;
-        activeReviewInvoice.finalPayableTotal = calculatedTotal;
-        activeReviewInvoice.grand_total = calculatedTotal;
 
-        // 4. Compare this calculatedTotal against original printed_grand_total extracted from document.
-        // Account for Javascript floating-point math: Math.abs(calculatedTotal - printed_grand_total) <= 0.10
         const rawPrinted = activeReviewInvoice.printed_grand_total ?? activeReviewInvoice.printedGrandTotal;
         const printed_grand_total = (rawPrinted !== null && rawPrinted !== undefined && rawPrinted !== '')
             ? safeNum(rawPrinted)
@@ -97,31 +104,17 @@ export function TaxAllocationSection({
         const target = (printed_grand_total !== null && printed_grand_total > 0) ? printed_grand_total : calculatedTotal;
         const diff = Math.abs(calculatedTotal - target);
         const isBalanced = diff <= 0.10;
+        const nextMathStatus = isBalanced ? 'balanced' : 'mismatch';
+        const nextMathDiff = isBalanced ? 0 : Number(diff.toFixed(2));
 
-        // 5. The Critical Fix: If math now balances, dynamically set local verificationState to 'valid'
-        // and set mathDifference to 0 to make red warning disappear and enable "Approve & Next".
-        if (isBalanced) {
-            setLocalVerificationState('valid');
-            setLocalMathDifference(0);
-            activeReviewInvoice.verificationState = 'valid';
-            activeReviewInvoice.verification_state = 'verified';
-            activeReviewInvoice.mathDifference = 0;
-            activeReviewInvoice.math_difference = 0;
-            if (onVerificationChange) {
-                onVerificationChange({ verificationState: 'valid', mathDifference: 0 });
-            }
-        } else {
-            setLocalVerificationState('needs_review');
-            const roundedDiff = Number(diff.toFixed(2));
-            setLocalMathDifference(roundedDiff);
-            activeReviewInvoice.verificationState = 'needs_review';
-            activeReviewInvoice.mathDifference = roundedDiff;
-            activeReviewInvoice.math_difference = roundedDiff;
-            if (onVerificationChange) {
-                onVerificationChange({ verificationState: 'needs_review', mathDifference: roundedDiff });
-            }
+        setLocalMathStatus(nextMathStatus);
+        setLocalMathDifference(nextMathDiff);
+
+        if (onVerificationChange) {
+            onVerificationChange({ mathStatus: nextMathStatus, mathDifference: nextMathDiff });
         }
     }, [
+        activeReviewInvoice?.id,
         activeReviewInvoice?.taxBreakdown?.cgst,
         activeReviewInvoice?.taxBreakdown?.sgst,
         activeReviewInvoice?.taxBreakdown?.igst,
@@ -146,17 +139,18 @@ export function TaxAllocationSection({
         ? safeNum(activeReviewInvoice.printed_grand_total)
         : (activeReviewInvoice.printedGrandTotal ? safeNum(activeReviewInvoice.printedGrandTotal) : null);
 
-    const isMathBalanced = localVerificationState === 'valid' ||
-        localVerificationState === 'verified' ||
-        localMathDifference === 0 ||
-        activeReviewInvoice.verificationState === 'valid' ||
-        activeReviewInvoice.verificationState === 'verified' ||
-        activeReviewInvoice.mathDifference === 0 ||
-        (targetPrintedTotal !== null && targetPrintedTotal > 0
-            ? Math.abs(computedNetTotal - targetPrintedTotal) < 0.1
-            : Math.abs(computedNetTotal - safeNum(activeReviewInvoice.totalAmount)) < 0.1);
+    const isMathBalanced = localMathStatus === 'balanced' && (
+        targetPrintedTotal !== null && targetPrintedTotal > 0
+            ? Math.abs(computedNetTotal - targetPrintedTotal) <= 0.10
+            : Math.abs(computedNetTotal - safeNum(activeReviewInvoice.totalAmount)) <= 0.10
+    );
 
     const hasMathMismatch = !isMathBalanced;
+
+    const isInvoiceVerified = activeReviewInvoice.isVerified === true ||
+        activeReviewInvoice.approvalStatus === 'verified' ||
+        activeReviewInvoice.verificationState === 'verified' ||
+        activeReviewInvoice.verification_state === 'verified';
 
     return (
         <div
@@ -273,24 +267,28 @@ export function TaxAllocationSection({
                             {isSaving ? 'Saving...' : 'Save Changes'}
                         </button>
                     )}
-                    {onApproveAndNext && (
+                    {(onVerifyApprove || onApproveAndNext) && (
                         <button
                             type="button"
-                            onClick={onApproveAndNext}
-                            disabled={hasMathMismatch}
-                            className={`px-4 py-1.5 rounded-lg text-white text-xs font-semibold shadow-xs transition-colors flex items-center gap-1.5 ml-auto mb-1 ${
+                            onClick={onVerifyApprove || onApproveAndNext}
+                            disabled={hasMathMismatch || isSaving || isInvoiceVerified}
+                            className={`px-4 py-1.5 rounded-lg text-xs font-semibold shadow-xs transition-colors flex items-center gap-1.5 ml-auto mb-1 ${
                                 hasMathMismatch
                                     ? 'bg-slate-300 text-slate-500 cursor-not-allowed opacity-60'
-                                    : 'bg-blue-600 hover:bg-blue-700 cursor-pointer'
+                                    : isInvoiceVerified
+                                        ? 'bg-emerald-600 text-white cursor-default'
+                                        : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
                             }`}
                         >
-                            <span className="material-symbols-outlined text-[16px]">check_circle</span>
-                            <span>Approve & Next</span>
+                            <span className="material-symbols-outlined text-[16px]">
+                                {isInvoiceVerified ? 'verified' : 'check_circle'}
+                            </span>
+                            <span>{isInvoiceVerified ? 'Verified & Tally-Ready' : 'Verify & Approve'}</span>
                         </button>
                     )}
                     {!hasMathMismatch ? (
-                        <span className="text-[11px] font-semibold text-emerald-700 flex items-center justify-end gap-1 px-1 mt-1">
-                            <span className="material-symbols-outlined text-[14px]">check_circle</span> Math Verified
+                        <span className="text-[11px] font-semibold text-blue-700 flex items-center justify-end gap-1 px-1 mt-1">
+                            <span className="material-symbols-outlined text-[14px]">check_circle</span> Math Balanced
                         </span>
                     ) : (
                         <span className="text-[11px] font-bold text-rose-600 flex items-center justify-end gap-1 px-1 mt-1">

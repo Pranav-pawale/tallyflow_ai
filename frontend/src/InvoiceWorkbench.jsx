@@ -522,6 +522,7 @@ export default function InvoiceWorkbench({
                                             <img
                                                 src={previewSrc}
                                                 alt={file.name}
+                                                loading="lazy"
                                                 className="max-w-full max-h-full object-contain select-none"
                                             />
                                         ) : (
