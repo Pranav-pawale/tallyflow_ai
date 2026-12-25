@@ -1,7 +1,9 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { SignedIn, SignedOut, SignIn, UserButton, useAuth } from "@clerk/clerk-react";
 import InvoiceWorkbench from './InvoiceWorkbench';
+import CompanySwitcher from './CompanySwitcher';
 import { TaxAllocationSection } from './AuditReview';
+import UpgradeModal from './UpgradeModal';
 
 // Utility: Comprehensive Date Parser that parses ISO, Indian (DD-MM-YYYY), slash, and 8-digit formats
 export const parseDateParts = (rawDate) => {
@@ -130,21 +132,37 @@ export const formatDateForTallyXML = (isoDateStr) => {
     return formatTallyDate(isoDateStr);
 };
 
+const API_BASE_URL = (import.meta.env?.VITE_API_URL || 'http://localhost:5000').replace(/\/+$/, '');
+
 export const getInvoiceImageUrl = (invoice) => {
     if (!invoice) return '';
-    const rawUrl = invoice.file_url || invoice.fileUrl || '';
+    const rawCandidates = [
+        invoice.fileUrl,
+        invoice.file_url,
+        invoice.filePath,
+        invoice.file_path
+    ].filter((u) => typeof u === 'string' && u.trim() !== '' && !u.trim().startsWith('blob:'));
+
+    const rawUrl = rawCandidates[0] ? rawCandidates[0].trim() : '';
     if (rawUrl) {
-        if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://') || rawUrl.startsWith('blob:')) {
+        if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
             return rawUrl;
         }
         if (rawUrl.startsWith('/')) {
-            return `http://localhost:5000${rawUrl}`;
+            return `${API_BASE_URL}${rawUrl}`;
         }
-        return `http://localhost:5000/${rawUrl}`;
+        return `${API_BASE_URL}/${rawUrl}`;
     }
-    const fileName = invoice.file_name || invoice.fileName;
-    if (fileName) {
-        return `http://localhost:5000/uploads/${fileName}`;
+
+    const savedFileName = invoice.file_name || invoice.fileName;
+    if (savedFileName) {
+        return `${API_BASE_URL}/uploads/${savedFileName}`;
+    }
+
+    // Ephemeral fallback only while an unpersisted row is still extracting
+    const blobFallback = invoice.fileUrl || invoice.file_url || '';
+    if (typeof blobFallback === 'string' && blobFallback.startsWith('blob:')) {
+        return blobFallback;
     }
     return '';
 };
@@ -302,9 +320,12 @@ export const applySafeDateToXml = (xmlString, targetIsoDateOrFY) => {
 };
 
 function App() {
-    const { getToken, isSignedIn } = useAuth();
+    const { getToken, isSignedIn, isLoaded } = useAuth();
     // 1. Reactive State Management (0 hardcoded mock records!)
     const [invoices, setInvoices] = useState([]);
+    const [usage, setUsage] = useState({ plan: 'trial', used: 0, limit: 25, isLimitReached: false });
+    const [isUpgradeModalOpen, setIsUpgradeModalOpen] = useState(false);
+    const [isRefreshingPlan, setIsRefreshingPlan] = useState(false);
     const [selectedIds, setSelectedIds] = useState(new Set());
     const [activeFilter, setActiveFilter] = useState('all'); // 'all' | 'needs_review' | 'verified'
     const [searchQuery, setSearchQuery] = useState('');
@@ -313,18 +334,11 @@ function App() {
     const [showRawXml, setShowRawXml] = useState(false);
     const [showTallyImportGuide, setShowTallyImportGuide] = useState(false);
     const [copyLabel, setCopyLabel] = useState('Copy XML');
-    const [isSyncing, setIsSyncing] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const [toast, setToast] = useState(null); // { message, type: 'success' | 'error' }
     const [isUploading, setIsUploading] = useState(false);
     const [isFileDragging, setIsFileDragging] = useState(false);
-    const [isDataMappingOpen, setIsDataMappingOpen] = useState(true);
     const [isDataModalOpen, setIsDataModalOpen] = useState(false);
-    const [companies, setCompanies] = useState(["Tata Motors (FY 24-25)", "Reliance Retail Ltd", "Infosys Technologies"]);
-    const [selectedCompany, setSelectedCompany] = useState(companies[0]);
-    const [isOrgDropdownOpen, setIsOrgDropdownOpen] = useState(false);
-    const [isAddingCompany, setIsAddingCompany] = useState(false);
-    const [newCompanyName, setNewCompanyName] = useState('');
     const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
     const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
 
@@ -349,7 +363,9 @@ function App() {
                         const rawDate = inv.invoice_date || inv.date || inv.invoiceDate || '';
                         const isoDate = parseIndianDateToISO(rawDate);
                         const fileName = inv.file_name || inv.fileName || '';
-                        const fileUrl = inv.file_url || inv.fileUrl || (fileName ? `/uploads/${fileName}` : '');
+                        const persistedCandidate = [inv.file_url, inv.fileUrl, inv.file_path, inv.filePath]
+                            .find((u) => typeof u === 'string' && u.trim() !== '' && !u.trim().startsWith('blob:'));
+                        const fileUrl = persistedCandidate || (fileName ? `/uploads/${fileName}` : '');
                         const isVerified = inv.isVerified === true || inv.approvalStatus === 'verified' || inv.verificationState === 'verified' || inv.verification_state === 'verified';
                         const approvalStatus = isVerified ? 'verified' : 'pending_review';
                         const mathDiff = Number(inv.mathDifference ?? inv.math_difference ?? 0);
@@ -381,16 +397,59 @@ function App() {
             fetchInvoices();
         }
     }, [getToken, isSignedIn]);
+
+    const fetchUsage = useCallback(async () => {
+        if (!isLoaded || !isSignedIn) return null;
+        try {
+            const token = await getToken();
+            if (!token) return null;
+            const response = await fetch(`${API_BASE_URL}/api/usage`, {
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': 'application/json'
+                }
+            });
+            const result = await response.json();
+            if (response.ok && result.success) {
+                const nextUsage = {
+                    plan: result.plan || 'trial',
+                    used: typeof result.used === 'number' ? result.used : 0,
+                    limit: typeof result.limit === 'number' ? result.limit : 25,
+                    isLimitReached: Boolean(result.isLimitReached)
+                };
+                setUsage(nextUsage);
+                return nextUsage;
+            }
+        } catch (err) {
+            console.error('Error fetching usage:', err);
+        }
+        return null;
+    }, [getToken, isSignedIn, isLoaded]);
+
+    useEffect(() => {
+        if (isLoaded && isSignedIn) {
+            fetchUsage();
+        }
+    }, [isLoaded, isSignedIn, fetchUsage]);
+
+    const handleRefreshPlan = async () => {
+        setIsRefreshingPlan(true);
+        try {
+            const updatedUsage = await fetchUsage();
+            if (updatedUsage && !updatedUsage.isLimitReached) {
+                setIsUpgradeModalOpen(false);
+                setToast({ message: 'Plan status refreshed! You are ready to upload invoices.', type: 'success' });
+            }
+        } finally {
+            setIsRefreshingPlan(false);
+        }
+    };
     const accountMenuRef = useRef(null);
-    const orgDropdownRef = useRef(null);
     const userMenuRef = useRef(null);
 
     // Close dropdowns on click outside
     useEffect(() => {
         const handleClickOutside = (e) => {
-            if (orgDropdownRef.current && !orgDropdownRef.current.contains(e.target)) {
-                setIsOrgDropdownOpen(false);
-            }
             if (userMenuRef.current && !userMenuRef.current.contains(e.target)) {
                 setIsUserMenuOpen(false);
             }
@@ -478,19 +537,6 @@ function App() {
     }, [activeReviewInvoice?.id]);
 
     const fileInputRef = useRef(null);
-
-    // Handle Company Deletion
-    const handleDeleteCompany = (companyToDelete, e) => {
-        e.stopPropagation();
-        if (companies.length <= 1) return;
-
-        const updatedCompanies = companies.filter(c => c !== companyToDelete);
-        setCompanies(updatedCompanies);
-
-        if (selectedCompany === companyToDelete) {
-            setSelectedCompany(updatedCompanies[0]);
-        }
-    };
 
     // Helper: Safe Number Parsing
     const safeNum = (val) => parseFloat(val) || 0;
@@ -789,16 +835,25 @@ function App() {
         const handleKeyDown = (e) => {
             if ((e.ctrlKey || e.metaKey) && (e.key === 'u' || e.key === 'U')) {
                 e.preventDefault();
+                if (usage.isLimitReached) {
+                    setIsUpgradeModalOpen(true);
+                    return;
+                }
                 if (fileInputRef.current) fileInputRef.current.click();
             }
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, []);
+    }, [usage.isLimitReached]);
 
     // Handle Multi-file Upload and Extraction Pipeline
     const handleFileUpload = async (files) => {
         if (!files || files.length === 0) return;
+
+        if (usage.isLimitReached) {
+            setIsUpgradeModalOpen(true);
+            return;
+        }
 
         setErrorAlert(null);
 
@@ -861,17 +916,49 @@ function App() {
 
             const resData = await response.json();
 
+            if (response.status === 403 && resData.code === 'TRIAL_LIMIT_REACHED') {
+                fileMap.forEach((blobUrl) => {
+                    try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+                });
+                setInvoices(prev => {
+                    const tempIds = new Set(tempRows.map(t => t.id));
+                    return prev.filter(item => !tempIds.has(item.id));
+                });
+                const nextLimit = typeof resData.limit === 'number' ? resData.limit : usage.limit;
+                const nextUsed = typeof resData.used === 'number' ? resData.used : usage.used;
+                setUsage({
+                    plan: resData.plan || usage.plan,
+                    used: nextUsed,
+                    limit: nextLimit,
+                    isLimitReached: nextLimit !== -1 && nextUsed >= nextLimit
+                });
+                setIsUpgradeModalOpen(true);
+                setIsUploading(false);
+                return;
+            }
+
             if (!response.ok || !resData.success) {
                 throw new Error(resData.error || 'Failed to extract invoice data from server.');
             }
 
             const extractedRawList = resData.data || [];
-            const extractedList = extractedRawList.map((inv, idx) => ({
-                ...inv,
-                // Task 1: Normalize Indian date format to ISO for <input type="date">
-                invoiceDate: parseIndianDateToISO(inv.invoiceDate || ''),
-                fileUrl: fileMap.get(inv.fileName) || tempRows[idx]?.fileUrl || null
-            }));
+            const extractedList = extractedRawList.map((inv, idx) => {
+                const persistedUrl = [inv.fileUrl, inv.file_url, inv.filePath, inv.file_path]
+                    .find((u) => typeof u === 'string' && u.trim() !== '' && !u.trim().startsWith('blob:'))
+                    || (inv.file_name ? `/uploads/${inv.file_name}` : '');
+                return {
+                    ...inv,
+                    // Task 1: Normalize Indian date format to ISO for <input type="date">
+                    invoiceDate: parseIndianDateToISO(inv.invoiceDate || ''),
+                    fileUrl: persistedUrl || fileMap.get(inv.fileName) || tempRows[idx]?.fileUrl || null,
+                    file_url: persistedUrl || inv.file_url || null
+                };
+            });
+
+            // Clean up ephemeral blob preview URLs now that backend persisted URLs are available
+            fileMap.forEach((blobUrl) => {
+                try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+            });
 
             // Replace temp rows with real extracted JSON objects
             setInvoices(prev => {
@@ -888,6 +975,7 @@ function App() {
             });
 
             setIsUploading(false);
+            await fetchUsage();
 
         } catch (err) {
             console.error("Upload error:", err);
@@ -1034,15 +1122,20 @@ function App() {
     // Total Tax Detected (sum of cgst + sgst + igst)
     const totalTaxDetected = useMemo(() => {
         return invoices.reduce((sum, inv) => {
-            if (inv.verificationState === 'extracting') return sum;
-            const tax = (inv.taxBreakdown?.cgst || 0) + (inv.taxBreakdown?.sgst || 0) + (inv.taxBreakdown?.igst || 0);
-            return sum + tax;
+            if (isInvoiceExtracting(inv)) return sum;
+            const cgst = safeNum(inv.taxBreakdown?.cgst ?? inv.total_cgst);
+            const sgst = safeNum(inv.taxBreakdown?.sgst ?? inv.total_sgst);
+            const igst = safeNum(inv.taxBreakdown?.igst ?? inv.total_igst);
+            return sum + cgst + sgst + igst;
         }, 0);
     }, [invoices]);
 
     // Total Invoice Value
     const totalValueProcessed = useMemo(() => {
-        return invoices.reduce((sum, inv) => sum + (inv.totalAmount || 0), 0);
+        return invoices.reduce((sum, inv) => {
+            if (isInvoiceExtracting(inv)) return sum;
+            return sum + safeNum(inv.totalAmount ?? inv.grand_total);
+        }, 0);
     }, [invoices]);
 
     // Filtered Invoices List
@@ -1110,6 +1203,10 @@ function App() {
         e.preventDefault();
         setIsDragging(false);
         if (isUploading) return;
+        if (usage.isLimitReached) {
+            setIsUpgradeModalOpen(true);
+            return;
+        }
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
             handleFileUpload(e.dataTransfer.files);
         }
@@ -1146,60 +1243,6 @@ function App() {
             return () => clearTimeout(timer);
         }
     }, [toast]);
-
-    // Direct HTTP POST Sync to local TallyPrime (Port 9000)
-    const handleSyncToTally = async (xmlString) => {
-        if (!xmlString) {
-            setToast({
-                message: 'No XML data available to sync.',
-                type: 'error'
-            });
-            setErrorAlert('No XML data available to sync.');
-            return;
-        }
-
-        setIsSyncing(true);
-        setToast(null);
-
-        try {
-            const response = await fetch('http://localhost:5000/api/sync-tally', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ xmlData: xmlString })
-            });
-
-            if (response.ok) {
-                setToast({
-                    message: 'Successfully synced to TallyPrime!',
-                    type: 'success'
-                });
-                setErrorAlert(null);
-            } else {
-                let errorMsg = 'Failed to connect to Tally. Ensure TallyPrime is open and running on port 9000.';
-                try {
-                    const data = await response.json();
-                    if (data?.error) errorMsg = data.error;
-                } catch (_) {}
-                setToast({
-                    message: errorMsg,
-                    type: 'error'
-                });
-                setErrorAlert(errorMsg);
-            }
-        } catch (err) {
-            console.error('Error syncing to Tally:', err);
-            const errorMsg = 'Failed to connect to Tally. Ensure TallyPrime is open and running on port 9000.';
-            setToast({
-                message: errorMsg,
-                type: 'error'
-            });
-            setErrorAlert(errorMsg);
-        } finally {
-            setIsSyncing(false);
-        }
-    };
 
     // Phase 3 Math Calculations for Audit Review
     const computedTotalTax = activeReviewInvoice ? safeNum(activeReviewInvoice.taxBreakdown?.cgst) + safeNum(activeReviewInvoice.taxBreakdown?.sgst) + safeNum(activeReviewInvoice.taxBreakdown?.igst) : 0;
@@ -1447,99 +1490,8 @@ function App() {
                                 <span>AI Extraction Active</span>
                             </div>
 
-                            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100/80 border border-slate-200 text-[11px] font-medium text-slate-600">
-                                <span className="material-symbols-outlined text-[15px] text-slate-400">database</span>
-                                <span>Tally ODBC :9000</span>
-                            </div>
-
-                            {/* Dynamic B2B Company Selector (Mock Organization Switcher) */}
-                            <div className="relative" ref={orgDropdownRef}>
-                                <button
-                                    type="button"
-                                    onClick={() => setIsOrgDropdownOpen(!isOrgDropdownOpen)}
-                                    className="bg-white border border-slate-200 hover:border-slate-300 rounded-lg px-2.5 py-1 text-slate-700 hover:bg-slate-50 focus:outline-none shadow-2xs font-sans text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-                                >
-                                    <div className="w-4 h-4 rounded bg-blue-600 text-white flex items-center justify-center text-[10px] font-bold">
-                                        TM
-                                    </div>
-                                    <span>{selectedCompany}</span>
-                                    <span className="material-symbols-outlined text-[14px] text-slate-400 ml-0.5">unfold_more</span>
-                                </button>
-                                {isOrgDropdownOpen && (
-                                    <div className="absolute right-0 mt-1 w-56 bg-white border border-slate-200 rounded-xl shadow-lg z-50 py-1 font-sans text-xs">
-                                        <div className="px-3 py-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-100">
-                                            Select Active Company
-                                        </div>
-                                        {companies.map((comp) => (
-                                            <button
-                                                key={comp}
-                                                type="button"
-                                                onClick={() => { setSelectedCompany(comp); setIsOrgDropdownOpen(false); setIsAddingCompany(false); }}
-                                                className={`w-full text-left px-3 py-1.5 flex items-center justify-between hover:bg-slate-50 transition-colors ${selectedCompany === comp ? 'font-semibold text-blue-600 bg-blue-50/50' : 'text-slate-700'}`}
-                                            >
-                                                <span className="truncate pr-2">{comp}</span>
-                                                <div className="flex items-center gap-1.5 shrink-0">
-                                                    {selectedCompany === comp && <span className="material-symbols-outlined text-[14px] text-blue-600">check</span>}
-                                                    <div
-                                                        onClick={(e) => handleDeleteCompany(comp, e)}
-                                                        className="text-slate-400 hover:text-rose-500 p-0.5 rounded transition-colors flex items-center justify-center cursor-pointer"
-                                                        title="Delete company"
-                                                    >
-                                                        <span className="text-[14px] font-bold">&times;</span>
-                                                    </div>
-                                                </div>
-                                            </button>
-                                        ))}
-                                        <div className="border-t border-slate-100 mt-1">
-                                            {isAddingCompany ? (
-                                                <div className="px-3 py-2 flex items-center gap-2">
-                                                    <input
-                                                        type="text"
-                                                        autoFocus
-                                                        className="text-sm px-2 py-1 w-full border-b border-blue-500 bg-slate-50 focus:outline-none text-slate-700"
-                                                        placeholder="Enter company name..."
-                                                        value={newCompanyName}
-                                                        onChange={(e) => setNewCompanyName(e.target.value)}
-                                                        onKeyDown={(e) => {
-                                                            if (e.key === 'Enter' && newCompanyName.trim() !== '') {
-                                                                const trimmed = newCompanyName.trim();
-                                                                if (!companies.includes(trimmed)) {
-                                                                    setCompanies(prev => [...prev, trimmed]);
-                                                                }
-                                                                setSelectedCompany(trimmed);
-                                                                setNewCompanyName('');
-                                                                setIsAddingCompany(false);
-                                                            } else if (e.key === 'Escape') {
-                                                                setIsAddingCompany(false);
-                                                                setNewCompanyName('');
-                                                            }
-                                                        }}
-                                                    />
-                                                    <button
-                                                        type="button"
-                                                        className="text-slate-400 hover:text-slate-600 p-1 flex items-center justify-center"
-                                                        onClick={(e) => { e.stopPropagation(); setIsAddingCompany(false); setNewCompanyName(''); }}
-                                                    >
-                                                        <span className="material-symbols-outlined text-[14px]">close</span>
-                                                    </button>
-                                                </div>
-                                            ) : (
-                                                <button
-                                                    type="button"
-                                                    onClick={(e) => {
-                                                        e.preventDefault();
-                                                        setIsAddingCompany(true);
-                                                    }}
-                                                    className="w-full text-left px-3 py-1.5 text-blue-600 hover:bg-slate-50 transition-colors flex items-center gap-1.5"
-                                                >
-                                                    <span className="material-symbols-outlined text-[15px]">add</span>
-                                                    <span>Add Custom Company...</span>
-                                                </button>
-                                            )}
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
+                            {/* Multi-Company Dropdown Switcher */}
+                            <CompanySwitcher />
 
                             {/* User Avatar & Account Management (Clerk UserButton) */}
                             <div className="relative">
@@ -1604,14 +1556,44 @@ function App() {
                             */}
                         </div>
 
-                        {/* Ultra-Minimal Footer */}
-                        <div className="px-3 pt-2.5 border-t border-slate-200/80 bg-slate-50/50">
-                            <div className="flex items-center justify-between text-[11px] text-slate-500 font-medium">
-                                <span>Tally Connection</span>
-                                <span className="text-emerald-700 font-medium inline-flex items-center gap-1.5">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span> Connected
-                                </span>
-                            </div>
+                        {/* Plan & Usage Badge */}
+                        <div className="px-3 pt-3 border-t border-slate-200/80">
+                            {usage.plan === 'trial' ? (
+                                <button
+                                    type="button"
+                                    onClick={() => setIsUpgradeModalOpen(true)}
+                                    className={`w-full text-left px-3 py-2.5 rounded-lg border transition-colors ${
+                                        usage.isLimitReached
+                                            ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100/80'
+                                            : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                                    }`}
+                                >
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="text-xs font-semibold truncate">
+                                            {usage.used} / {usage.limit} Trial Invoices
+                                        </span>
+                                        <span className="text-[10px] font-medium text-emerald-700 shrink-0">
+                                            Upgrade
+                                        </span>
+                                    </div>
+                                    <div className="mt-1.5 h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                                        <div
+                                            className={`h-full rounded-full transition-all ${
+                                                usage.isLimitReached ? 'bg-amber-500' : 'bg-emerald-600'
+                                            }`}
+                                            style={{
+                                                width: `${usage.limit > 0 ? Math.min(100, Math.round((usage.used / usage.limit) * 100)) : 0}%`
+                                            }}
+                                        />
+                                    </div>
+                                </button>
+                            ) : (
+                                <div className="w-full px-3 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800">
+                                    <span className="text-xs font-semibold block truncate">
+                                        Pro Plan • {usage.limit === -1 ? 'Unlimited' : `${usage.used} / ${usage.limit} Invoices`}
+                                    </span>
+                                </div>
+                            )}
                         </div>
                     </aside>
 
@@ -1704,6 +1686,17 @@ function App() {
                                 <div className="flex flex-col lg:flex-row gap-5 p-5">
 
                                     {/* LEFT COLUMN: Document Viewer with Hover Bounding Box Overlay */}
+                                    {(() => {
+                                        const docUrl = getInvoiceImageUrl(activeReviewInvoice);
+                                        const cleanDocPath = docUrl ? docUrl.toLowerCase().split('?')[0] : '';
+                                        const isPdf = Boolean(
+                                            activeReviewInvoice.fileType === 'pdf' ||
+                                            (cleanDocPath && cleanDocPath.endsWith('.pdf')) ||
+                                            (activeReviewInvoice.fileName && activeReviewInvoice.fileName.toLowerCase().endsWith('.pdf')) ||
+                                            (activeReviewInvoice.file_name && activeReviewInvoice.file_name.toLowerCase().endsWith('.pdf'))
+                                        );
+
+                                        return (
                                     <div className="w-full lg:w-[45%] flex flex-col gap-3 sticky top-28 self-start">
                                         <div className="bg-white border border-slate-200/80 rounded-xl p-4 shadow-xs flex flex-col items-center justify-center relative overflow-hidden">
                                             <div className="w-full flex items-center justify-between pb-3 border-b border-slate-100 mb-3">
@@ -1711,41 +1704,62 @@ function App() {
                                                     <span className="material-symbols-outlined text-[18px] text-blue-600">visibility</span>
                                                     <span>Original Invoice Document</span>
                                                 </div>
-                                                <span className="text-[11px] font-mono text-slate-400">
-                                                    {activeReviewInvoice.fileSize || 'Image Document'}
-                                                </span>
+                                                <div className="flex items-center gap-3">
+                                                    {isPdf && docUrl && (
+                                                        <a
+                                                            href={docUrl}
+                                                            target="_blank"
+                                                            rel="noopener noreferrer"
+                                                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-700 hover:underline"
+                                                        >
+                                                            <span className="material-symbols-outlined text-[14px]">open_in_new</span>
+                                                            <span>Open PDF in New Tab</span>
+                                                        </a>
+                                                    )}
+                                                    <span className="text-[11px] font-mono text-slate-400">
+                                                        {activeReviewInvoice.fileSize || (isPdf ? 'PDF Document' : 'Image Document')}
+                                                    </span>
+                                                </div>
                                             </div>
 
                                             {/* Document Representation & Interactive Overlay */}
                                             <div 
-                                                ref={invoiceContainerRef}
-                                                onWheel={handleWheel}
-                                                onMouseMove={handleMouseMove}
-                                                onMouseUp={handleMouseUp}
-                                                onMouseLeave={() => {
+                                                ref={isPdf ? null : invoiceContainerRef}
+                                                onWheel={isPdf ? undefined : handleWheel}
+                                                onMouseMove={isPdf ? undefined : handleMouseMove}
+                                                onMouseUp={isPdf ? undefined : handleMouseUp}
+                                                onMouseLeave={isPdf ? undefined : () => {
                                                     setIsDragging(false);
                                                 }}
                                                 className="w-full h-full min-h-[600px] flex items-center justify-center bg-gray-50 border border-gray-200 rounded-lg overflow-hidden relative select-none overscroll-contain touch-none"
                                             >
-                                                {getInvoiceImageUrl(activeReviewInvoice) ? (
-                                                    <img
-                                                        src={getInvoiceImageUrl(activeReviewInvoice)}
-                                                        alt={activeReviewInvoice.fileName || activeReviewInvoice.file_name || "Original Invoice"}
-                                                        loading="lazy"
-                                                        draggable={false}
-                                                        className={`max-w-full max-h-full object-contain ${isDragging ? '' : 'transition-transform duration-100 ease-out'} select-none`}
-                                                        style={{ 
-                                                            transform: `scale(${zoomScale}) translate(${pan.x / zoomScale}px, ${pan.y / zoomScale}px)`,
-                                                            cursor: zoomScale > 1 ? (isDragging ? 'grabbing' : 'grab') : 'zoom-in' 
-                                                        }}
-                                                        onWheel={handleWheel}
-                                                        onMouseDown={handleMouseDown}
-                                                        onMouseMove={handleMouseMove}
-                                                        onMouseUp={handleMouseUp}
-                                                        onMouseLeave={() => {
-                                                            setIsDragging(false);
-                                                        }}
-                                                    />
+                                                {docUrl ? (
+                                                    isPdf ? (
+                                                        <iframe
+                                                            src={`${docUrl}#toolbar=1&navpanes=0`}
+                                                            title={activeReviewInvoice.fileName || activeReviewInvoice.file_name || 'Original Invoice PDF'}
+                                                            className="w-full h-[70vh] rounded border-0 bg-white"
+                                                        />
+                                                    ) : (
+                                                        <img
+                                                            src={docUrl}
+                                                            alt={activeReviewInvoice.fileName || activeReviewInvoice.file_name || "Original Invoice"}
+                                                            loading="lazy"
+                                                            draggable={false}
+                                                            className={`max-w-full max-h-full object-contain ${isDragging ? '' : 'transition-transform duration-100 ease-out'} select-none`}
+                                                            style={{ 
+                                                                transform: `scale(${zoomScale}) translate(${pan.x / zoomScale}px, ${pan.y / zoomScale}px)`,
+                                                                cursor: zoomScale > 1 ? (isDragging ? 'grabbing' : 'grab') : 'zoom-in' 
+                                                            }}
+                                                            onWheel={handleWheel}
+                                                            onMouseDown={handleMouseDown}
+                                                            onMouseMove={handleMouseMove}
+                                                            onMouseUp={handleMouseUp}
+                                                            onMouseLeave={() => {
+                                                                setIsDragging(false);
+                                                            }}
+                                                        />
+                                                    )
                                                 ) : (
                                                     /* Dynamic Fallback Visual Mock Invoice Document */
                                                     <div className="w-full max-w-sm bg-white p-6 rounded-lg shadow-md border border-slate-200 space-y-4 font-mono text-[11px]">
@@ -1809,7 +1823,7 @@ function App() {
                                                         </span>
                                                     </div>
                                                 )}
-                                                {zoomScale > 1 && (
+                                                {!isPdf && zoomScale > 1 && (
                                                     <div className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-slate-900/75 text-white text-[11px] font-mono backdrop-blur-xs pointer-events-none select-none z-10 shadow-xs">
                                                         {Math.round(zoomScale * 100)}%
                                                     </div>
@@ -1817,6 +1831,8 @@ function App() {
                                             </div>
                                         </div>
                                     </div>
+                                        );
+                                    })()}
 
                                     {/* RIGHT COLUMN: Interactive Data Audit Panel */}
                                     <div className="w-full lg:w-[55%] space-y-4">
@@ -2277,7 +2293,6 @@ function App() {
                                                 </div>
                                             </div>
                                             <div className="flex items-center gap-3">
-                                                <span className="text-[11px] text-slate-500 hidden md:inline">Real-time GSTR-2B matching & arithmetic integrity check</span>
                                                 <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 font-medium">
                                                     <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
                                                     <span>Multimodal Vision Ready</span>
@@ -2294,6 +2309,8 @@ function App() {
                                             onUpload={handleFileUpload}
                                             isUploading={isUploading}
                                             fileInputRef={fileInputRef}
+                                            disabled={usage.isLimitReached}
+                                            onDisabledClick={() => setIsUpgradeModalOpen(true)}
                                         />
 
                                         {/* ERROR ALERT BANNER */}
@@ -2609,7 +2626,7 @@ function App() {
                                                     </div>
                                                     <p className="text-[11px] text-emerald-600 font-medium flex items-center gap-1">
                                                         <span className="material-symbols-outlined text-[13px]">cable</span>
-                                                        <span>{totalInvoicesCount} File(s) in Workbench</span>
+                                                        <span>{totalInvoicesCount} {totalInvoicesCount === 1 ? 'File' : 'Files'} in Workbench</span>
                                                     </p>
                                                 </div>
                                                 <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200/80 flex items-center justify-center text-slate-600">
@@ -2631,7 +2648,7 @@ function App() {
                                 <div className="flex flex-col">
                                     <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Selected Items</span>
                                     <span className="font-mono font-bold text-slate-800 text-xs">
-                                        {selectedInvoices.length} of {totalInvoicesCount} File(s)
+                                        {selectedInvoices.length} of {totalInvoicesCount} {totalInvoicesCount === 1 ? 'File' : 'Files'}
                                     </span>
                                 </div>
 
@@ -2705,44 +2722,10 @@ function App() {
                                             const combinedXml = combineTallyXmlList(xmls);
                                             setXmlModalData({ vendor: `Batch (${selectedInvoices.length} invoices)`, invNo: 'BATCH', xml: combinedXml });
                                         }}
-                                        className={`h-8 px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 shadow-xs transition-all ${selectedInvoices.length > 0 ? 'bg-slate-900 text-white hover:bg-slate-800 cursor-pointer' : 'bg-slate-100 text-slate-400 cursor-not-allowed opacity-60'}`}
+                                        className={`h-8 px-4 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-all ${selectedInvoices.length > 0 ? 'bg-slate-900 text-white hover:bg-slate-800 cursor-pointer' : 'bg-slate-100 text-slate-400 cursor-not-allowed opacity-60'}`}
                                     >
                                         <span className="material-symbols-outlined text-[16px]">file_download</span>
                                         <span>Export Batch XML</span>
-                                    </button>
-
-                                    <button
-                                        type="button"
-                                        disabled={selectedInvoices.length === 0}
-                                        onClick={() => {
-                                            if (selectedInvoices.length === 0) return;
-                                            // Task 5: Download the batch XML file and show import guide
-                                            const xmls = selectedInvoices.map(i => {
-                                                let xml = i.tallyXml || '';
-                                                const curDate = i.invoiceDate || i.invoice_date || i.date;
-                                                if (xml && curDate) {
-                                                    const formatted = formatTallyDate(curDate);
-                                                    xml = xml
-                                                        .replace(/<DATE>[\s\S]*?<\/DATE>/gi, `<DATE>${formatted}</DATE>`)
-                                                        .replace(/<EFFECTIVEDATE>[\s\S]*?<\/EFFECTIVEDATE>/gi, `<EFFECTIVEDATE>${formatted}</EFFECTIVEDATE>`)
-                                                        .replace(/<REFERENCEDATE>[\s\S]*?<\/REFERENCEDATE>/gi, `<REFERENCEDATE>${formatted}</REFERENCEDATE>`);
-                                                }
-                                                return xml;
-                                            });
-                                            const combinedXml = combineTallyXmlList(xmls);
-                                            const blob = new Blob([combinedXml], { type: 'application/xml' });
-                                            const url = URL.createObjectURL(blob);
-                                            const a = document.createElement('a');
-                                            a.href = url;
-                                            a.download = `tally_voucher_BATCH.xml`;
-                                            a.click();
-                                            URL.revokeObjectURL(url);
-                                            setShowTallyImportGuide(true);
-                                        }}
-                                        className={`h-8 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-all ${selectedInvoices.length > 0 ? 'bg-blue-600 text-white hover:bg-blue-700 cursor-pointer' : 'bg-slate-100 text-slate-400 cursor-not-allowed opacity-60'}`}
-                                    >
-                                        <span className="material-symbols-outlined text-[16px]">send</span>
-                                        <span>Push to TallyPrime</span>
                                     </button>
                                 </div>
                             </div>
@@ -2836,10 +2819,6 @@ function App() {
                                 {/* Action Footer Bar */}
                                 <div className="pt-2 border-t border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                                     <div className="flex items-center gap-4">
-                                        <div className="flex items-center gap-1.5 opacity-80">
-                                            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                                            <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">Port 9000 Ready</span>
-                                        </div>
                                         <button type="button" onClick={() => setShowRawXml(!showRawXml)} className="text-[11px] text-slate-500 hover:text-slate-700 underline underline-offset-2 transition-colors">
                                             {showRawXml ? 'Hide Raw XML Code' : 'View Raw XML Code'}
                                         </button>
@@ -2848,31 +2827,9 @@ function App() {
                                         <button type="button" onClick={() => { setXmlModalData(null); setShowRawXml(false); }} className="text-xs font-medium text-slate-500 hover:text-slate-800 transition-colors px-2 py-1">
                                             Back &rarr;
                                         </button>
-                                        <button type="button" onClick={handleDownloadXml} className="bg-slate-900 hover:bg-slate-800 text-white font-medium px-4 py-2.5 rounded-xl shadow-sm text-xs sm:text-sm flex items-center gap-2 transition-colors">
+                                        <button type="button" onClick={handleDownloadXml} className="bg-slate-900 hover:bg-slate-800 text-white font-semibold px-4 py-2.5 rounded-xl shadow-sm text-xs sm:text-sm flex items-center gap-2 transition-colors cursor-pointer">
                                             <span className="material-symbols-outlined text-[18px]">download</span>
                                             <span>Download Combined Tally XML</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => {
-                                                // Task 5: Download batch XML + show import guide
-                                                if (!xmlModalData?.xml) return;
-                                                const finalXml = xmlModalData.xml;
-                                                const blob = new Blob([finalXml], { type: 'application/xml' });
-                                                const url = URL.createObjectURL(blob);
-                                                const a = document.createElement('a');
-                                                a.href = url;
-                                                a.download = `tally_voucher_BATCH.xml`;
-                                                a.click();
-                                                URL.revokeObjectURL(url);
-                                                setXmlModalData(null);
-                                                setShowRawXml(false);
-                                                setShowTallyImportGuide(true);
-                                            }}
-                                            className="bg-blue-600 hover:bg-blue-700 text-white font-medium px-4 py-2.5 rounded-xl shadow-sm text-xs sm:text-sm flex items-center gap-2 transition-colors cursor-pointer"
-                                        >
-                                            <span className="material-symbols-outlined text-[18px]">send</span>
-                                            <span>Direct Sync to Tally (Port 9000)</span>
                                         </button>
                                     </div>
                                 </div>
@@ -3023,6 +2980,16 @@ function App() {
                             </div>
                         </div>
                     )}
+
+                    {/* PLAN UPGRADE MODAL */}
+                    <UpgradeModal
+                        isOpen={isUpgradeModalOpen}
+                        onClose={() => setIsUpgradeModalOpen(false)}
+                        used={usage.used}
+                        limit={usage.limit}
+                        onRefreshPlan={handleRefreshPlan}
+                        isRefreshing={isRefreshingPlan}
+                    />
 
                     {/* FLOATING TOAST NOTIFICATION */}
                     {toast && (

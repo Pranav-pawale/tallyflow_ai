@@ -3,7 +3,7 @@ dns.setDefaultResultOrder('ipv4first');
 require('dotenv').config({ override: true });
 const express = require('express');
 const cors = require('cors');
-const { ClerkExpressRequireAuth } = require('@clerk/clerk-sdk-node');
+const { ClerkExpressRequireAuth, clerkClient } = require('@clerk/clerk-sdk-node');
 const rateLimit = require('express-rate-limit');
 const dotenv = require('dotenv');
 const multer = require('multer');
@@ -44,7 +44,60 @@ db.serialize(() => {
         createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
         UNIQUE(orgId, rawVendorName)
     )`, (err) => { if (err) console.error('Table init error (vendors):', err.message); });
+
+    db.run(`CREATE TABLE IF NOT EXISTS user_usage (
+        userId TEXT PRIMARY KEY,
+        invoicesUsed INTEGER DEFAULT 0
+    )`, (err) => { if (err) console.error('Table init error (user_usage):', err.message); });
 });
+
+/**
+ * Fetch user's plan and invoice limit from Clerk publicMetadata.
+ * Falls back safely to { plan: 'trial', limit: 25 } if lookup fails.
+ */
+async function getUserPlanAndLimit(userId) {
+    if (!userId || userId === 'default_user') {
+        return { plan: 'trial', limit: 25 };
+    }
+    try {
+        const user = await clerkClient.users.getUser(userId);
+        const metadata = user?.publicMetadata;
+        const plan = metadata?.plan || 'trial';
+        const limit = typeof metadata?.invoiceLimit === 'number' ? metadata.invoiceLimit : 25;
+        return { plan, limit };
+    } catch (err) {
+        console.warn(`[Plan Lookup] Clerk metadata lookup failed for user ${userId}, falling back to trial:`, err.message);
+        return { plan: 'trial', limit: 25 };
+    }
+}
+
+/**
+ * Query current invoicesUsed count for a user from SQLite.
+ */
+function getUserInvoicesUsed(userId) {
+    return new Promise((resolve, reject) => {
+        if (!userId) return resolve(0);
+        db.get('SELECT invoicesUsed FROM user_usage WHERE userId = ?', [userId], (err, row) => {
+            if (err) return reject(err);
+            resolve(row && typeof row.invoicesUsed === 'number' ? row.invoicesUsed : 0);
+        });
+    });
+}
+
+/**
+ * Increment user's invoicesUsed count atomically in SQLite.
+ */
+function incrementUserInvoicesUsed(userId, count) {
+    return new Promise((resolve, reject) => {
+        if (!userId || !count || count <= 0) return resolve();
+        const sql = `INSERT INTO user_usage (userId, invoicesUsed) VALUES (?, ?)
+                     ON CONFLICT(userId) DO UPDATE SET invoicesUsed = invoicesUsed + excluded.invoicesUsed`;
+        db.run(sql, [userId, count], function (err) {
+            if (err) return reject(err);
+            resolve();
+        });
+    });
+}
 
 // Safe vendor save helper
 function saveVendorMapping(orgId, rawVendorName, tallyLedgerName, gstin) {
@@ -1457,6 +1510,40 @@ app.post('/api/vendors', (req, res) => {
     res.json({ success: true });
 });
 
+function cleanupUploadedFiles(files) {
+    (files || []).forEach(f => {
+        try {
+            if (f.path && fs.existsSync(f.path)) fs.unlink(f.path, () => { });
+        } catch (e) { }
+    });
+}
+
+// API ENDPOINT: GET /api/usage (Plan-aware usage status for current user)
+app.get('/api/usage', ClerkExpressRequireAuth({}), async (req, res) => {
+    try {
+        const userId = req.auth ? req.auth.userId : null;
+        if (!userId) {
+            return res.status(401).json({ success: false, error: 'Unauthenticated request' });
+        }
+
+        const [invoicesUsed, { plan, limit }] = await Promise.all([
+            getUserInvoicesUsed(userId),
+            getUserPlanAndLimit(userId)
+        ]);
+
+        return res.json({
+            success: true,
+            plan,
+            used: invoicesUsed,
+            limit,
+            isLimitReached: limit !== -1 && invoicesUsed >= limit
+        });
+    } catch (err) {
+        console.error('Error fetching user usage:', err.message);
+        return res.status(500).json({ success: false, error: 'Failed to retrieve usage data.' });
+    }
+});
+
 // API ENDPOINT: POST /api/extract-invoice (Supports concurrent multi-file upload processing)
 app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, upload.any(), async (req, res) => {
     const uploadedFiles = req.files || [];
@@ -1472,20 +1559,34 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
         }
 
         if (uploadedFiles.length > 25) {
-            uploadedFiles.forEach(f => {
-                try {
-                    if (f.path && fs.existsSync(f.path)) fs.unlink(f.path, () => { });
-                } catch (e) { }
-            });
+            cleanupUploadedFiles(uploadedFiles);
             return res.status(400).json({
                 success: false,
                 error: 'Maximum 25 invoices allowed per upload batch. Please split larger batches.'
             });
         }
 
+        // Plan-aware usage cap enforcement before sharp or processFileWithGemini
+        const [invoicesUsed, { plan, limit }] = await Promise.all([
+            getUserInvoicesUsed(userId),
+            getUserPlanAndLimit(userId)
+        ]);
+
+        if (limit !== -1 && (invoicesUsed >= limit || invoicesUsed + uploadedFiles.length > limit)) {
+            cleanupUploadedFiles(uploadedFiles);
+            return res.status(403).json({
+                success: false,
+                code: 'TRIAL_LIMIT_REACHED',
+                error: 'Invoice limit reached for your current plan.',
+                plan,
+                used: invoicesUsed,
+                limit
+            });
+        }
+
         const apiKey = process.env.GEMINI_API_KEY;
         if (!apiKey || apiKey === 'your_gemini_api_key_here' || apiKey.trim() === '') {
-            uploadedFiles.forEach(f => { if (fs.existsSync(f.path)) fs.unlink(f.path, () => { }); });
+            cleanupUploadedFiles(uploadedFiles);
             return res.status(500).json({
                 success: false,
                 error: 'Gemini API Key is not configured on the backend server. Please set GEMINI_API_KEY in your .env file.'
@@ -1549,6 +1650,7 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
                     const finalLedgerName = savedLedger || (audited.vendor_name ? `${audited.vendor_name} Ledger` : 'Sundry Creditors');
                     const xml = generateTallyXml(audited);
                     const finalFilename = file.filename || path.basename(originalPath);
+                    const isPdfFile = Boolean((file.mimetype && file.mimetype.includes('pdf')) || (file.originalname && file.originalname.toLowerCase().endsWith('.pdf')));
                     const isMathBalanced = audited.verification_state === 'verified';
                     const mathStatus = isMathBalanced ? 'balanced' : 'mismatch';
                     const approvalStatus = 'pending_review';
@@ -1560,7 +1662,7 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
                         userId: userId || null,
                         fileName: file.originalname,
                         fileSize: formatBytes(file.size),
-                        fileType: file.mimetype.includes('pdf') ? 'pdf' : 'image',
+                        fileType: isPdfFile ? 'pdf' : 'image',
                         file_name: finalFilename,
                         filePath: `/uploads/${finalFilename}`,
                         file_path: `/uploads/${finalFilename}`,
@@ -1728,6 +1830,11 @@ app.post('/api/extract-invoice', ClerkExpressRequireAuth({}), extractLimiter, up
                 }
             });
             stmt.finalize();
+
+            const successfulCount = results.filter(inv => inv && inv.id && !inv.id.endsWith('_err')).length;
+            if (successfulCount > 0) {
+                await incrementUserInvoicesUsed(userId, successfulCount);
+            }
         } catch (dbErr) {
             console.error('Database Insert Error:', dbErr.message);
             return res.status(500).json({ success: false, error: dbErr.message });
@@ -1797,11 +1904,18 @@ app.get('/api/invoices', ClerkExpressRequireAuth({}), (req, res) => {
                     if (!parsed.file_name && row.fileName) {
                         parsed.file_name = row.fileName;
                     }
+                    const isBlobUrl = (u) => typeof u === 'string' && u.trim().startsWith('blob:');
+                    if (isBlobUrl(parsed.fileUrl)) delete parsed.fileUrl;
+                    if (isBlobUrl(parsed.file_url)) delete parsed.file_url;
                     if (!parsed.fileUrl && !parsed.file_url) {
+                        const persistedPath = parsed.filePath || parsed.file_path;
                         const targetFile = parsed.file_name || row.fileName;
-                        if (targetFile) {
-                            parsed.fileUrl = `/uploads/${targetFile}`;
-                            parsed.file_url = `/uploads/${targetFile}`;
+                        const resolvedUrl = (persistedPath && !isBlobUrl(persistedPath))
+                            ? persistedPath
+                            : (targetFile ? `/uploads/${targetFile}` : '');
+                        if (resolvedUrl) {
+                            parsed.fileUrl = resolvedUrl;
+                            parsed.file_url = resolvedUrl;
                         }
                     }
                     if (parsed && (!parsed.tallyXml || parsed.tallyXml.includes('<ALLLEDGERENTRIES.LIST>') || parsed.tallyXml.includes('<TAXTYPE>GST</TAXTYPE>'))) {
@@ -1847,8 +1961,14 @@ app.put('/api/invoices/:id', ClerkExpressRequireAuth({}), (req, res) => {
                 return res.status(500).json({ success: false, error: 'Failed to parse existing invoice data.' });
             }
 
-            // Merge updates into existing record
+            // Merge updates into existing record (never overwrite persisted /uploads/ URL with ephemeral blob: URL)
             const merged = { ...existing, ...updates, id };
+            if (typeof updates.fileUrl === 'string' && updates.fileUrl.trim().startsWith('blob:') && existing.fileUrl && !existing.fileUrl.trim().startsWith('blob:')) {
+                merged.fileUrl = existing.fileUrl;
+            }
+            if (typeof updates.file_url === 'string' && updates.file_url.trim().startsWith('blob:') && existing.file_url && !existing.file_url.trim().startsWith('blob:')) {
+                merged.file_url = existing.file_url;
+            }
 
             // Ensure date fields updated from audit review take strict priority
             const updatedDate = updates.invoiceDate || updates.invoice_date || updates.date;

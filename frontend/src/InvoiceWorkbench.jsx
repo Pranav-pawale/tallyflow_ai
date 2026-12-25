@@ -152,7 +152,8 @@ export default function InvoiceWorkbench({
     onUpload,
     isUploading = false,
     fileInputRef: externalFileInputRef,
-    disabled = false
+    disabled = false,
+    onDisabledClick
 }) {
     // 1. Core multi-file state tracking
     const [selectedFiles, setSelectedFiles] = useState([]);
@@ -338,7 +339,12 @@ export default function InvoiceWorkbench({
 
     // Trigger upload with the rotated File objects
     const handleSubmitUpload = () => {
-        if (selectedFiles.length === 0 || isUploading) return;
+        if (isUploading) return;
+        if (disabled) {
+            if (onDisabledClick) onDisabledClick();
+            return;
+        }
+        if (selectedFiles.length === 0) return;
         if (onUpload) {
             onUpload(selectedFiles);
         }
@@ -364,7 +370,11 @@ export default function InvoiceWorkbench({
         e.preventDefault();
         e.stopPropagation();
         setIsDragOver(false);
-        if (isUploading || disabled) return;
+        if (isUploading) return;
+        if (disabled) {
+            if (onDisabledClick) onDisabledClick();
+            return;
+        }
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
             addFiles(e.dataTransfer.files);
         }
@@ -392,7 +402,14 @@ export default function InvoiceWorkbench({
                     onDragOver={onDragOver}
                     onDragLeave={onDragLeave}
                     onDrop={onDrop}
-                    onClick={() => !isUploading && !disabled && fileInputRef.current && fileInputRef.current.click()}
+                    onClick={() => {
+                        if (isUploading) return;
+                        if (disabled) {
+                            if (onDisabledClick) onDisabledClick();
+                            return;
+                        }
+                        if (fileInputRef.current) fileInputRef.current.click();
+                    }}
                     className={`group relative border border-dashed ${isDragOver ? 'border-blue-500 bg-blue-50/50' : 'border-slate-300 hover:border-slate-400 bg-white'} ${isUploading ? 'opacity-85 pointer-events-none' : ''} transition-all py-6 px-6 text-center rounded-xl shadow-2xs cursor-pointer flex flex-col items-center justify-center`}
                 >
                     <div className={`w-10 h-10 rounded-lg border flex items-center justify-center transition-colors mb-2 ${isUploading ? 'bg-blue-50 border-blue-200 text-blue-600' : 'bg-slate-100 border-slate-200/80 text-slate-500 group-hover:text-slate-800 group-hover:bg-slate-200/60'}`}>
@@ -411,10 +428,15 @@ export default function InvoiceWorkbench({
                     <div className="mt-3.5 flex items-center justify-center gap-3">
                         <button
                             type="button"
-                            disabled={isUploading || disabled}
+                            disabled={isUploading}
                             onClick={(e) => {
                                 e.stopPropagation();
-                                if (!isUploading && !disabled && fileInputRef.current) fileInputRef.current.click();
+                                if (isUploading) return;
+                                if (disabled) {
+                                    if (onDisabledClick) onDisabledClick();
+                                    return;
+                                }
+                                if (fileInputRef.current) fileInputRef.current.click();
                             }}
                             className={`px-3.5 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 shadow-xs transition-colors ${isUploading ? 'bg-slate-400 text-white cursor-not-allowed' : 'bg-slate-900 text-white hover:bg-slate-800'}`}
                         >
